@@ -8,7 +8,6 @@ dependencies = [
   "djangorestframework==3.16.1",
   "djangorestframework-simplejwt==5.5.1",
   "django-filter==25.2",
-  "django-cors-headers==4.9.0",
   "drf-spectacular==0.29.0",
   "psycopg[binary]==3.3.2",
   "argon2-cffi==25.1.0",
@@ -17,6 +16,6 @@ dependencies = [
   "whitenoise==6.9.0",
 ]
 
-[build-system]
-requires = ["setuptools==80.9.0"]
-build-backend = "setuptools.build_meta"
+[tool.poetry]
+# Aplicação, não biblioteca: o Poetry só gerencia as dependências, sem empacotar o projeto.
+package-mode = false

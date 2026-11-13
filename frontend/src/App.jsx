@@ -1,13 +1,68 @@
-import { Route, Routes } from 'react-router-dom'
-import { AppShell } from './components/AppShell'
-import { PrivateRoute, PublicOnlyRoute, RoleRoute } from './components/RouteGuards'
-import { LoginPage, PasswordResetPage } from './pages/AuthPages'
-import { ErrorPage, PrivacyPage } from './pages/InfoPages'
-import TicketsPage from './pages/TicketsPage'
-import NewTicketPage from './pages/NewTicketPage'
-import TicketDetailPage from './pages/TicketDetailPage'
-import DashboardPage from './pages/DashboardPage'
-import CrudPage from './pages/CrudPage'
-import UsersPage from './pages/UsersPage'
-import ProfilePage from './pages/ProfilePage'
-export default function App(){return <Routes><Route element={<PublicOnlyRoute/>}><Route path="/login" element={<LoginPage/>}/><Route path="/recuperar-senha" element={<PasswordResetPage/>}/></Route><Route path="/privacidade" element={<PrivacyPage/>}/><Route element={<PrivateRoute/>}><Route element={<AppShell/>}><Route index element={<TicketsPage/>}/><Route path="/chamados" element={<TicketsPage/>}/><Route path="/chamados/novo" element={<NewTicketPage/>}/><Route path="/chamados/:id" element={<TicketDetailPage/>}/><Route path="/perfil" element={<ProfilePage/>}/><Route element={<RoleRoute role="tech"/>}><Route path="/dashboard" element={<DashboardPage/>}/><Route path="/cadastros/setores" element={<CrudPage type="sectors"/>}/><Route path="/cadastros/categorias" element={<CrudPage type="categories"/>}/><Route path="/cadastros/equipamentos" element={<CrudPage type="equipments"/>}/></Route><Route element={<RoleRoute role="staff"/>}><Route path="/admin/usuarios" element={<UsersPage/>}/></Route><Route path="/403" element={<ErrorPage code="403" title="Acesso não autorizado" text="Seu perfil não possui permissão para acessar esta área."/>}/><Route path="*" element={<ErrorPage/>}/></Route></Route><Route path="*" element={<ErrorPage/>}/></Routes>}
+/**
+ * Definição das rotas (URLs) da aplicação e das regras de acesso a cada uma.
+ */
+import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom'
+import { useAuth } from './auth'
+import { isAdmin, isTechnician } from './format'
+import { PageSkeleton } from './components/common'
+import { Layout } from './components/Layout'
+import { ErrorPage, LoginPage, PasswordResetPage, PrivacyPage } from './pages/PublicPages'
+import { NewTicketPage, TicketDetailPage, TicketListPage } from './pages/TicketPages'
+import { CatalogPage, DashboardPage, ProfilePage, UsersPage } from './pages/ManagementPages'
+
+/**
+ * Libera a rota apenas para usuários autenticados que atendem à regra de acesso.
+ * - Enquanto a sessão é verificada, mostra um esqueleto de carregamento.
+ * - Sem usuário, redireciona ao login guardando a página de origem (para voltar depois).
+ * - Sem permissão, mostra a página de acesso não autorizado.
+ * - Caso contrário, renderiza as rotas filhas (<Outlet />).
+ * @param {{ canAccess?: (user: object) => boolean }} props Regra de acesso; por padrão, qualquer usuário logado.
+ */
+function ProtectedRoute({ canAccess = () => true }) {
+  const { user, checkingSession } = useAuth()
+  const location = useLocation()
+  if (checkingSession) return <PageSkeleton />
+  if (!user) return <Navigate to="/login" state={{ from: location }} replace />
+  if (!canAccess(user)) return <ErrorPage title="Acesso não autorizado" description="Seu perfil não possui permissão para acessar esta área." />
+  return <Outlet />
+}
+
+/** Componente raiz de rotas. As rotas aninhadas herdam a proteção e o layout das rotas acima delas. */
+export default function App() {
+  return (
+    <Routes>
+      {/* Páginas públicas: não exigem login nem usam o layout com menu. */}
+      <Route path="/login" element={<LoginPage />} />
+      <Route path="/recuperar-senha" element={<PasswordResetPage />} />
+      <Route path="/privacidade" element={<PrivacyPage />} />
+
+      {/* Área logada: qualquer usuário autenticado, dentro do layout com navbar e sidebar. */}
+      <Route element={<ProtectedRoute />}>
+        <Route element={<Layout />}>
+          {/* A raiz "/" leva direto à lista de chamados. */}
+          <Route index element={<Navigate to="/chamados" replace />} />
+          <Route path="chamados" element={<TicketListPage />} />
+          <Route path="chamados/novo" element={<NewTicketPage />} />
+          <Route path="chamados/:id" element={<TicketDetailPage />} />
+          <Route path="perfil" element={<ProfilePage />} />
+
+          {/* Área técnica: painel e cadastros, para técnicos e administradores. */}
+          <Route element={<ProtectedRoute canAccess={isTechnician} />}>
+            <Route path="dashboard" element={<DashboardPage />} />
+            <Route path="cadastros/setores" element={<CatalogPage catalog="sectors" />} />
+            <Route path="cadastros/categorias" element={<CatalogPage catalog="categories" />} />
+            <Route path="cadastros/equipamentos" element={<CatalogPage catalog="equipmentTypes" />} />
+          </Route>
+
+          {/* Área administrativa: gestão de usuários, só para administradores. */}
+          <Route element={<ProtectedRoute canAccess={isAdmin} />}>
+            <Route path="admin/usuarios" element={<UsersPage />} />
+          </Route>
+
+          {/* Qualquer outro endereço: página "não encontrada". */}
+          <Route path="*" element={<ErrorPage />} />
+        </Route>
+      </Route>
+    </Routes>
+  )
+}

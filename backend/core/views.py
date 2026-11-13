@@ -1,3 +1,5 @@
+"""Views utilitárias compartilhadas pelo projeto."""
+
 from django.db import connection
 from django.db.utils import DatabaseError
 from drf_spectacular.utils import OpenApiTypes, extend_schema
@@ -11,6 +13,12 @@ from rest_framework.response import Response
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def health(request):
+    """Verificação de saúde da API (endpoint público).
+
+    Executa uma consulta mínima no banco. Retorna 200 se a API e o banco
+    estão funcionando, ou 503 se o banco estiver indisponível. É usada pelo
+    healthcheck do Docker para saber se o container está pronto.
+    """
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT 1")

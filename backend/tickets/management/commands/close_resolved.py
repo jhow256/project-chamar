@@ -1,3 +1,12 @@
+"""Comando de gerenciamento que fecha automaticamente chamados resolvidos.
+
+Uso: python manage.py close_resolved [--days N]
+
+Um chamado RESOLVIDO há pelo menos N dias (padrão 5) e sem comentários
+nesse intervalo é considerado aceito pelo solicitante e passa para FECHADO.
+Pode ser agendado (por exemplo, via cron) para rodar periodicamente.
+"""
+
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand, CommandError
@@ -8,9 +17,12 @@ from tickets.models import Ticket, TicketHistory
 
 
 class Command(BaseCommand):
+    """Fecha chamados resolvidos que ficaram sem interação durante o prazo definido."""
+
     help = "Fecha chamados resolvidos sem interação recente (padrão: 5 dias)."
 
     def add_arguments(self, parser):
+        """Define o parâmetro opcional --days (prazo em dias corridos)."""
         parser.add_argument(
             "--days",
             type=int,
@@ -20,11 +32,20 @@ class Command(BaseCommand):
 
     @transaction.atomic
     def handle(self, *args, **options):
+        """Seleciona os chamados elegíveis, fecha cada um e registra no histórico.
+
+        Tudo roda em uma única transação: se algo falhar, nenhum chamado é alterado.
+        """
         days = options["days"]
         if days < 1:
             raise CommandError("O prazo deve ser de pelo menos 1 dia.")
 
+        # Data limite: chamados resolvidos antes dela já cumpriram o prazo.
         cutoff = timezone.now() - timedelta(days=days)
+        # Elegíveis: RESOLVIDOS, não excluídos, resolvidos antes do limite e sem
+        # comentários posteriores ao limite. select_for_update trava as linhas
+        # para que ninguém as altere durante o fechamento; distinct remove
+        # duplicatas geradas pela junção com os comentários.
         tickets = (
             Ticket.objects.select_for_update()
             .filter(
@@ -39,10 +60,13 @@ class Command(BaseCommand):
 
         closed = 0
         for ticket in tickets:
+            # O histórico exige um usuário responsável: usa o técnico do
+            # chamado ou, na falta dele, o solicitante.
             actor = ticket.technician or ticket.requester
             previous = ticket.status
             ticket.status = Ticket.Status.CLOSED
             ticket.save(update_fields=["status", "updated_at"])
+            # Marca no histórico que o fechamento foi automático.
             TicketHistory.objects.create(
                 ticket=ticket,
                 previous_status=previous,

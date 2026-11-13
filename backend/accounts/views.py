@@ -1,3 +1,17 @@
+"""Endpoints de autenticação, perfil, LGPD e gestão de usuários.
+
+Fluxo de autenticação adotado:
+- o login devolve um token de acesso JWT (curta duração) no corpo da resposta
+  e grava o token de renovação (refresh) em um cookie HttpOnly, inacessível
+  ao JavaScript do navegador;
+- a renovação e o logout exigem token CSRF, porque dependem desse cookie;
+- falhas de login são contadas por IP e geram bloqueio temporário
+  (ver accounts/services.py).
+
+Também expõe endpoints da LGPD (exportação de dados, consentimento,
+política de privacidade e anonimização) e o CRUD de usuários para administradores.
+"""
+
 import hashlib
 from django.conf import settings
 from django.contrib.auth import authenticate
@@ -19,10 +33,18 @@ from . import services as login_guard
 from .models import Consent, User
 from .serializers import ConsentSerializer, ProfileSerializer, UserSerializer
 
+# Nome do cookie HttpOnly que guarda o token de renovação (refresh token).
 COOKIE = "refresh_token"
 
 
 def enforce_csrf(request):
+    """Executa manualmente a verificação CSRF do Django em uma view da API.
+
+    O DRF não aplica CSRF a requisições autenticadas por JWT. Como refresh e
+    logout usam um cookie (enviado automaticamente pelo navegador), é preciso
+    validar o CSRF para impedir que outro site dispare essas ações.
+    Retorna uma resposta 403 em caso de falha ou None se o token for válido.
+    """
     reason = CsrfViewMiddleware(lambda _request: None).process_view(request._request, None, (), {})
     if reason is not None:
         return Response(
@@ -39,10 +61,19 @@ def enforce_csrf(request):
 
 
 def set_refresh(response, token):
+    """Grava o refresh token em um cookie seguro na resposta.
+
+    - httponly: o JavaScript não consegue ler o cookie (proteção contra XSS);
+    - samesite=Strict: o navegador não envia o cookie em requisições de outros sites;
+    - path: o cookie só é enviado para as rotas de autenticação;
+    - max_age: 7 dias, igual à validade do refresh token.
+    """
     response.set_cookie(COOKIE, str(token), max_age=7 * 86400, httponly=True, secure=settings.REFRESH_COOKIE_SECURE, samesite="Strict", path="/api/v1/auth/")
 
 
 def blocked_response(seconds):
+    """Monta a resposta HTTP 429 enviada quando o IP está bloqueado por excesso de tentativas."""
+    # Arredonda os segundos para cima em minutos (divisão com teto), mínimo de 1.
     minutes = max(1, -(-seconds // 60))
     return Response(
         {
@@ -56,6 +87,7 @@ def blocked_response(seconds):
                 }
         },
         status=status.HTTP_429_TOO_MANY_REQUESTS,
+        # Cabeçalho padrão HTTP que informa ao cliente quando tentar novamente.
         headers={"Retry-After": str(seconds)},
     )
 
@@ -64,14 +96,24 @@ def blocked_response(seconds):
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def login(request):
+    """Autentica o usuário por e-mail e senha.
+
+    Em caso de sucesso, retorna o token de acesso e os dados do perfil, grava
+    o refresh token em cookie e garante a emissão do cookie CSRF. Em caso de
+    falha, contabiliza a tentativa do IP e informa quantas restam.
+    """
+    # 1) Recusa a tentativa logo no início se o IP já estiver bloqueado.
     blocked_for = login_guard.check_block(request)
     if blocked_for:
         audit(request, "LOGIN_BLOCKED", "auth", {"bloqueado_por_segundos": blocked_for})
         return blocked_response(blocked_for)
 
+    # 2) Valida as credenciais. Usuários inativos são tratados como credenciais
+    # inválidas, sem revelar que a conta existe.
     user = authenticate(request, email=request.data.get("email", "").lower(), password=request.data.get("password", ""))
     if not user or not user.is_active:
         remaining, block_seconds = login_guard.register_failure(request)
+        # Esta falha atingiu o limite e gerou o bloqueio.
         if block_seconds:
             audit(request, "LOGIN_BLOCKED", "auth", {"bloqueado_por_segundos": block_seconds})
             return blocked_response(block_seconds)
@@ -87,8 +129,11 @@ def login(request):
             status=401,
         )
 
+    # 3) Login válido: zera as falhas do IP e emite os tokens.
     login_guard.register_success(request)
     refresh = RefreshToken.for_user(user)
+    # get_token força o Django a enviar o cookie CSRF, que o frontend usará
+    # nas chamadas de refresh e logout.
     get_token(request)
     response = Response({"access": str(refresh.access_token), "user": ProfileSerializer(user).data})
     set_refresh(response, refresh)
@@ -100,6 +145,11 @@ def login(request):
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def refresh(request):
+    """Emite um novo token de acesso a partir do refresh token guardado no cookie.
+
+    Aplica rotação de tokens: o refresh token usado é colocado na blacklist e
+    um novo é emitido, de modo que um token roubado só funcione uma vez.
+    """
     csrf_error = enforce_csrf(request)
     if csrf_error:
         return csrf_error
@@ -107,6 +157,7 @@ def refresh(request):
     if not raw:
         return Response({"erro": {"codigo": "REFRESH_AUSENTE", "mensagem": "Sessão de renovação não encontrada.", "detalhes": {}}}, status=401)
     try:
+        # Invalida o token antigo e confere se o usuário ainda existe e está ativo.
         old = RefreshToken(raw)
         old.blacklist()
         user = User.objects.get(pk=old["user_id"], is_active=True)
@@ -122,6 +173,7 @@ def refresh(request):
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def logout(request):
+    """Encerra a sessão: invalida o refresh token e remove o cookie do navegador."""
     csrf_error = enforce_csrf(request)
     if csrf_error:
         return csrf_error
@@ -130,6 +182,7 @@ def logout(request):
         try:
             RefreshToken(raw).blacklist()
         except TokenError:
+            # Token já expirado ou inválido: não há o que invalidar.
             pass
     response = Response(status=status.HTTP_204_NO_CONTENT)
     response.delete_cookie(COOKIE, path="/api/v1/auth/", samesite="Strict")
@@ -143,10 +196,17 @@ def logout(request):
 @permission_classes([AllowAny])
 @throttle_classes([ScopedRateThrottle])
 def password_reset(request):
+    """Solicita a recuperação de senha, enviando um token por e-mail.
+
+    A resposta é sempre a mesma, exista ou não o e-mail, para não permitir
+    descobrir quais e-mails estão cadastrados. O endpoint tem limite de
+    requisições (escopo "password_reset") para evitar abuso.
+    """
     password_reset.throttle_scope = "password_reset"
     email = request.data.get("email", "").lower()
     user = User.objects.filter(email=email, is_active=True).first()
     if user:
+        # Token assinado do Django: deixa de valer quando a senha muda ou expira.
         token = default_token_generator.make_token(user)
         send_mail(
             "Recuperação de senha",
@@ -163,10 +223,12 @@ def password_reset(request):
 @permission_classes([AllowAny])
 @throttle_classes([ScopedRateThrottle])
 def password_reset_confirm(request):
+    """Confirma a recuperação de senha validando o token e definindo a nova senha."""
     password_reset_confirm.throttle_scope = "password_reset"
     user = User.objects.filter(pk=request.data.get("user_id"), is_active=True).first()
     token = request.data.get("token", "")
     new_password = request.data.get("new_password", "")
+    # Usuário inexistente e token inválido recebem a mesma resposta genérica.
     if not user or not default_token_generator.check_token(user, token):
         return Response(
             {"erro": {"codigo": "TOKEN_INVALIDO", "mensagem": "Token de recuperação inválido ou expirado.", "detalhes": {}}},
@@ -174,6 +236,8 @@ def password_reset_confirm(request):
         )
     from django.contrib.auth.password_validation import validate_password
     from django.core.exceptions import ValidationError as DjangoValidationError
+    # Aplica as mesmas regras de força de senha do cadastro e converte o erro
+    # do Django para o formato de validação do DRF.
     try:
         validate_password(new_password, user)
     except DjangoValidationError as exc:
@@ -188,6 +252,11 @@ def password_reset_confirm(request):
 @extend_schema(request=ProfileSerializer, responses=ProfileSerializer)
 @api_view(["GET", "PATCH"])
 def me(request):
+    """Consulta (GET) ou atualiza parcialmente (PATCH) o perfil do usuário logado.
+
+    Atende ao direito de correção de dados da LGPD; os campos editáveis são
+    limitados pelo ProfileSerializer.
+    """
     if request.method == "PATCH":
         serializer = ProfileSerializer(request.user, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
@@ -200,6 +269,10 @@ def me(request):
 @extend_schema(responses={200: OpenApiTypes.OBJECT})
 @api_view(["GET"])
 def data_export(request):
+    """Exporta os dados pessoais do usuário logado (direito de portabilidade da LGPD).
+
+    Reúne perfil, consentimentos, chamados abertos por ele e seus comentários.
+    """
     user = request.user
     data = {"user": ProfileSerializer(user).data, "consents": ConsentSerializer(user.consents.all(), many=True).data,
             "tickets": list(user.requested_tickets.values("number", "title", "description", "status", "urgency_perceived", "priority", "solution", "rating", "created_at")),
@@ -211,6 +284,7 @@ def data_export(request):
 @extend_schema(request=ConsentSerializer, responses={201: ConsentSerializer})
 @api_view(["POST"])
 def consent(request):
+    """Registra o aceite da política de privacidade pelo usuário logado."""
     serializer = ConsentSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     serializer.save(user=request.user)
@@ -222,6 +296,10 @@ def consent(request):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def privacy_policy(request):
+    """Retorna a política de privacidade vigente (endpoint público).
+
+    A versão informada aqui é a que o frontend envia ao registrar o consentimento.
+    """
     return Response({
         "version": "1.0.0",
         "title": "Política de Privacidade do Chamar",
@@ -240,11 +318,23 @@ def privacy_policy(request):
 @api_view(["GET"])
 @permission_classes([IsTechnician])
 def technicians(request):
+    """Lista os técnicos ativos (ID e nome), usada para atribuir chamados.
+
+    Retorna apenas o mínimo necessário, sem e-mail ou setor (minimização de dados).
+    """
     users = User.objects.filter(role=User.Role.TECHNICIAN, is_active=True).order_by("name")
     return Response([{"id": str(user.id), "name": user.name} for user in users])
 
 
 class UserViewSet(viewsets.ModelViewSet):
+    """CRUD de usuários, restrito a administradores.
+
+    Permite listar, filtrar, criar e editar usuários. A exclusão não é
+    oferecida (o método DELETE não está liberado): usuários são desativados e,
+    se necessário, anonimizados, preservando o histórico dos chamados.
+    """
+
+    # select_related evita uma consulta extra por usuário para buscar o setor.
     queryset = User.objects.select_related("sector").all()
     serializer_class = UserSerializer
     permission_classes = [IsAdmin]
@@ -254,26 +344,37 @@ class UserViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "patch", "head", "options"]
 
     def perform_create(self, serializer):
+        """Cria o usuário e registra a ação na auditoria."""
         user = serializer.save()
         audit(self.request, "USER_CREATED", f"user:{user.pk}")
 
     def perform_update(self, serializer):
+        """Atualiza o usuário e audita quais campos foram alterados (nunca a senha)."""
         user = serializer.save()
         safe_fields = sorted(set(serializer.validated_data) - {"password"})
         audit(self.request, "USER_UPDATED", f"user:{user.pk}", {"campos": safe_fields})
 
     @action(detail=True, methods=["post"])
     def anonymize(self, request, pk=None):
+        """Anonimiza os dados pessoais de um usuário inativo (direito de eliminação da LGPD).
+
+        Em vez de excluir o registro, substitui nome e e-mail por valores
+        genéricos, remove o setor e invalida a senha. Assim os chamados
+        continuam íntegros para estatística, sem identificar a pessoa.
+        """
         user = self.get_object()
+        # Exige desativação prévia para evitar anonimizar alguém em uso por engano.
         if user.is_active:
             from rest_framework.exceptions import ValidationError
             raise ValidationError({"user": "O usuário deve estar inativo antes da anonimização."})
+        # Hash irreversível gera um e-mail único (o campo é unique) sem revelar o original.
         digest = hashlib.sha256(f"{settings.SECRET_KEY}:{user.pk}".encode()).hexdigest()
         user.name = "Usuário anonimizado"
         user.email = f"anonimizado-{digest}@invalid.local"
         user.first_name = user.last_name = ""
         user.sector = None
         user.anonymized_at = timezone.now()
+        # Impede qualquer login futuro com essa conta.
         user.set_unusable_password()
         user.save()
         audit(request, "USER_ANONYMIZED", f"user:{user.pk}")

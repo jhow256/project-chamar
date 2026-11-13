@@ -1,10 +1,35 @@
-FROM python:3.13-slim
+# Imagem do backend Django, construída em duas etapas (multi-stage build)
+# para que a imagem final fique menor e sem ferramentas de build.
 
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+# Etapa 1: instala as dependências exatamente como travadas no poetry.lock.
+FROM python:3.13-slim AS dependencies
+# Poetry sem perguntas interativas; as dependências vão para um ambiente
+# virtual isolado em /opt/venv, que será copiado para a imagem final.
+ENV POETRY_NO_INTERACTION=1 \
+    VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:$PATH
+RUN pip install --no-cache-dir poetry==2.4.1 && python -m venv /opt/venv
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Copia só os arquivos de dependências antes do código: enquanto eles não
+# mudarem, o Docker reaproveita esta camada em cache e o build fica mais rápido.
+COPY pyproject.toml poetry.lock ./
+# Instala apenas as dependências de produção (sem as de desenvolvimento)
+# e sem instalar o próprio projeto como pacote.
+RUN poetry install --only main --no-root
+
+# Etapa 2: imagem final só com o ambiente pronto e o código, sem o Poetry.
+FROM python:3.13-slim
+# Não gera arquivos .pyc e envia a saída do Python direto para os logs do Docker.
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH=/opt/venv/bin:$PATH
+COPY --from=dependencies /opt/venv /opt/venv
+WORKDIR /app
+# Copia o código do backend (arquivos listados no .dockerignore ficam de fora).
 COPY . .
-RUN sed -i 's/\r//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
+# Remove quebras de linha do Windows (CRLF) do script, que impediriam sua
+# execução no Linux, e o torna executável.
+RUN sed -i 's/\r//' entrypoint.sh && chmod +x entrypoint.sh
+# Porta em que o Gunicorn escuta dentro da rede do Docker.
 EXPOSE 8000
 ENTRYPOINT ["/app/entrypoint.sh"]

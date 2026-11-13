@@ -1,15 +1,35 @@
 <!doctype html>
+<!-- Página HTML única da aplicação (SPA). O React é montado dentro de <div id="root">. -->
 <html lang="pt-BR">
   <head>
+    <!-- Codificação de caracteres e ajuste da largura para telas de celular. -->
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#116530" />
-    <meta name="description" content="Chamar — Central de atendimento de TI" />
-    <title>Chamar | Suporte de TI</title>
+    <!-- Mesma cor de --brand-900 (barra do navegador no celular) -->
+    <meta name="theme-color" content="#2f9a5c" />
+    <!-- Descrição, título da aba e ícone do site. -->
+    <meta name="description" content="Chamar — Central de chamados de TI" />
+    <title>Chamar | Central de chamados de TI</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      // Aplica o tema salvo antes do primeiro paint, evitando o "flash" do tema claro.
+      // Usa a mesma chave ('tema') e os mesmos valores lidos por src/theme.jsx.
+      (function () {
+        var darkTheme = false;
+        try { darkTheme = localStorage.getItem('tema') === 'escuro'; } catch (e) {}
+        document.documentElement.dataset.tema = darkTheme ? 'escuro' : 'claro';
+        document.documentElement.style.colorScheme = darkTheme ? 'dark' : 'light';
+      })();
+    </script>
+    <!-- Fonte Inter do Google Fonts. O preconnect adianta a conexão com os servidores de fonte. -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   </head>
   <body>
-    <a class="skip-link" href="#conteudo">Pular para o conteúdo</a>
+    <!-- Contêiner onde o React renderiza toda a interface. -->
     <div id="root"></div>
+    <!-- Script de entrada da aplicação, processado pelo Vite. -->
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

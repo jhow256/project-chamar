@@ -1,3 +1,13 @@
+"""Endpoints da API de chamados, categorias e download de anexos.
+
+Regras gerais de visibilidade:
+- colaboradores só enxergam os chamados que eles mesmos abriram;
+- técnicos e administradores enxergam todos os chamados;
+- chamados excluídos logicamente ficam ocultos, exceto nas ações de
+  exclusão e restauração.
+Toda ação relevante gera registro no histórico do chamado e na auditoria.
+"""
+
 from django.db import transaction
 from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404
@@ -19,23 +29,39 @@ from .services import is_technician, transition
 
 
 class CategoryViewSet(viewsets.ModelViewSet):
+    """CRUD de categorias de chamado (rota /api/v1/categories/).
+
+    Leitura liberada a qualquer usuário logado; criação e edição apenas para
+    técnicos e administradores. Não há exclusão: categorias são desativadas.
+    """
+
     queryset = Category.objects.all()
     serializer_class = CategorySerializer
     http_method_names = ["get", "post", "patch", "head", "options"]
 
     def get_permissions(self):
+        """Libera leitura para todos os usuários logados e escrita para técnicos/admins."""
         return [IsAuthenticated()] if self.action in ("list", "retrieve") else [IsTechnician()]
 
     def perform_create(self, serializer):
+        """Cria a categoria e registra na auditoria."""
         category = serializer.save()
         audit(self.request, "CATEGORY_CREATED", f"category:{category.pk}")
 
     def perform_update(self, serializer):
+        """Atualiza a categoria e audita os campos alterados."""
         category = serializer.save()
         audit(self.request, "CATEGORY_UPDATED", f"category:{category.pk}", {"campos": sorted(serializer.validated_data)})
 
 
 class TicketViewSet(viewsets.ModelViewSet):
+    """Gestão completa dos chamados (rota /api/v1/tickets/).
+
+    Além do CRUD (sem DELETE físico), oferece ações extras em
+    /tickets/<id>/<ação>/: assign, status, resolve, delete (lógico), restore,
+    rate, comments, attachments e history.
+    """
+
     serializer_class = TicketSerializer
     filterset_class = TicketFilter
     search_fields = ["number", "title", "description"]
@@ -43,18 +69,29 @@ class TicketViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "patch", "head", "options"]
 
     def get_queryset(self):
+        """Define quais chamados o usuário pode ver, conforme o perfil e a ação."""
+        # select_related carrega as relações em uma só consulta (evita N+1).
         qs = Ticket.objects.select_related("requester", "technician", "sector", "category", "equipment_type")
+        # Durante a geração do schema OpenAPI não há usuário real na requisição.
         if getattr(self, "swagger_fake_view", False):
             return qs.none()
         user = self.request.user
         privileged = is_technician(user)
+        # Excluir e restaurar precisam encontrar também os chamados já excluídos.
         if self.action in ("delete", "restore"):
             return qs if privileged else qs.filter(requester=user)
+        # Nas demais ações, chamados excluídos logicamente ficam ocultos.
         qs = qs.filter(deleted_at__isnull=True)
         return qs if privileged else qs.filter(requester=user)
 
     @transaction.atomic
     def perform_create(self, serializer):
+        """Abre um chamado em nome do usuário logado.
+
+        O solicitante e o setor vêm do próprio usuário (não do corpo da
+        requisição), o que impede abrir chamados em nome de outra pessoa.
+        Também cria o primeiro registro do histórico (status ABERTO).
+        """
         if not self.request.user.sector_id:
             raise ValidationError({"sector": "Seu usuário precisa estar vinculado a um setor."})
         ticket = serializer.save(requester=self.request.user, sector=self.request.user.sector)
@@ -63,25 +100,36 @@ class TicketViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def perform_update(self, serializer):
+        """Edita dados do chamado respeitando as regras de cada perfil.
+
+        - O colaborador só edita enquanto o chamado está ABERTO (antes do atendimento).
+        - Apenas título, descrição, urgência, categoria e tipo de equipamento
+          são editáveis; técnicos e administradores também podem alterar a prioridade.
+        Alterações de classificação ficam registradas no histórico com os valores antigo e novo.
+        """
         user = self.request.user
         privileged = is_technician(user)
         if not privileged and serializer.instance.status != Ticket.Status.OPEN:
             raise Conflict({"status": "O colaborador só pode editar chamados abertos."})
+        # Lista de campos que o perfil pode alterar; qualquer outro é recusado.
         allowed = {"title", "description", "urgency_perceived", "category", "equipment_type"}
         if privileged:
             allowed.add("priority")
         forbidden = set(serializer.validated_data) - allowed
         if forbidden:
             raise PermissionDenied("Há campos que seu perfil não pode alterar.")
+        # Guarda os valores anteriores dos campos rastreados para comparar após salvar.
         tracked = ("urgency_perceived", "priority", "category_id", "equipment_type_id")
         before = {field: getattr(serializer.instance, field) for field in tracked}
         ticket = serializer.save()
         changed = {}
+        # Nomes em português usados nos detalhes do histórico.
         labels = {"urgency_perceived": "urgencia_percebida", "priority": "prioridade", "category_id": "categoria", "equipment_type_id": "tipo_equipamento"}
         for field in tracked:
             current = getattr(ticket, field)
             if before[field] != current:
                 changed[labels[field]] = {"anterior": before[field], "novo": current}
+        # O status não muda; o registro documenta apenas a reclassificação.
         if changed:
             TicketHistory.objects.create(ticket=ticket, previous_status=ticket.status, new_status=ticket.status, changed_by=user, details={"campos_alterados": changed})
         audit(self.request, "TICKET_UPDATED", f"ticket:{ticket.pk}", {"campos": sorted(serializer.validated_data)})
@@ -89,12 +137,18 @@ class TicketViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], permission_classes=[IsTechnician])
     @transaction.atomic
     def assign(self, request, pk=None):
+        """O técnico logado assume o chamado.
+
+        Não é permitido em chamados finalizados. Se o chamado ainda estiver
+        ABERTO, ele passa automaticamente para EM_ATENDIMENTO.
+        """
         ticket = self.get_object()
         if ticket.status in (Ticket.Status.RESOLVED, Ticket.Status.CLOSED, Ticket.Status.CANCELED):
             raise Conflict({"status": "Não é possível atribuir um chamado finalizado."})
         previous_id = ticket.technician_id
         ticket.technician = request.user
         ticket.save(update_fields=["technician", "updated_at"])
+        # Registra no histórico quem era o técnico anterior e quem assumiu.
         TicketHistory.objects.create(ticket=ticket, previous_status=ticket.status, new_status=ticket.status, changed_by=request.user, details={"atribuicao": {"anterior": str(previous_id) if previous_id else None, "novo": str(request.user.id)}})
         if ticket.status == Ticket.Status.OPEN:
             ticket = transition(ticket, Ticket.Status.IN_PROGRESS, request.user)
@@ -103,34 +157,27 @@ class TicketViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"])
     def status(self, request, pk=None):
+        """Muda o status do chamado; as regras de transição ficam em services.transition."""
         ticket = transition(self.get_object(), request.data.get("status"), request.user, request.data.get("solution", ""))
         audit(request, "TICKET_STATUS_CHANGED", f"ticket:{ticket.pk}", {"status": ticket.status})
         return Response(self.get_serializer(ticket).data)
 
     @action(detail=True, methods=["post"], permission_classes=[IsTechnician])
     def resolve(self, request, pk=None):
+        """Atalho para resolver o chamado, exigindo o texto da solução."""
         ticket = transition(self.get_object(), Ticket.Status.RESOLVED, request.user, request.data.get("solution", ""))
         audit(request, "TICKET_RESOLVED", f"ticket:{ticket.pk}")
         return Response(self.get_serializer(ticket).data)
 
     @action(detail=True, methods=["post"])
-    def cancel(self, request, pk=None):
-        ticket = transition(self.get_object(), Ticket.Status.CANCELED, request.user)
-        audit(request, "TICKET_CANCELED", f"ticket:{ticket.pk}")
-        return Response(self.get_serializer(ticket).data)
-
-    @action(detail=True, methods=["post"])
-    def reopen(self, request, pk=None):
-        ticket = self.get_object()
-        if ticket.status != Ticket.Status.RESOLVED:
-            raise Conflict({"status": "Somente chamados resolvidos podem ser reabertos."})
-        ticket = transition(ticket, Ticket.Status.IN_PROGRESS, request.user)
-        audit(request, "TICKET_REOPENED", f"ticket:{ticket.pk}", {"status": Ticket.Status.IN_PROGRESS})
-        return Response(self.get_serializer(ticket).data)
-
-    @action(detail=True, methods=["post"])
     @transaction.atomic
     def delete(self, request, pk=None):
+        """Exclusão lógica do chamado: preenche deleted_at em vez de apagar o registro.
+
+        Restrita a técnicos e administradores. O chamado some das listagens e
+        do dashboard, mas pode ser restaurado.
+        """
+        # Trava a linha para evitar exclusão/restauração simultâneas.
         ticket = Ticket.objects.select_for_update().get(pk=self.get_object().pk)
         if not is_technician(request.user):
             raise PermissionDenied("Somente técnicos e administradores podem excluir chamados.")
@@ -145,6 +192,7 @@ class TicketViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     @transaction.atomic
     def restore(self, request, pk=None):
+        """Restaura um chamado excluído logicamente (limpa deleted_at). Restrita a técnicos e admins."""
         ticket = Ticket.objects.select_for_update().get(pk=self.get_object().pk)
         if not is_technician(request.user):
             raise PermissionDenied("Somente técnicos e administradores podem restaurar chamados.")
@@ -159,11 +207,17 @@ class TicketViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     @transaction.atomic
     def rate(self, request, pk=None):
+        """Registra a avaliação (nota de 1 a 5) do atendimento.
+
+        Somente o solicitante pode avaliar, apenas chamados RESOLVIDOS ou
+        FECHADOS e uma única vez (a nota não pode ser alterada depois).
+        """
         ticket = Ticket.objects.select_for_update().get(pk=self.get_object().pk)
         if ticket.requester_id != request.user.id or ticket.status not in (Ticket.Status.RESOLVED, Ticket.Status.CLOSED):
             raise PermissionDenied("Somente o solicitante pode avaliar um chamado resolvido ou fechado.")
         if ticket.rating is not None:
             raise Conflict({"rating": "Este chamado já foi avaliado e a avaliação não pode ser alterada."})
+        # Valores ausentes ou não numéricos viram 0 e caem na validação abaixo.
         try:
             rating = int(request.data.get("rating"))
         except (TypeError, ValueError):
@@ -178,6 +232,12 @@ class TicketViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["get", "post"])
     def comments(self, request, pk=None):
+        """Lista (GET) ou adiciona (POST) comentários do chamado.
+
+        Não aceita comentários em chamados FECHADOS ou CANCELADOS. Quando o
+        chamado aguarda o usuário e o próprio solicitante responde, o
+        chamado volta automaticamente para EM_ATENDIMENTO.
+        """
         ticket = self.get_object()
         if request.method == "GET":
             return Response(CommentSerializer(ticket.comments.select_related("author"), many=True).data)
@@ -192,6 +252,11 @@ class TicketViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["get", "post"])
     def attachments(self, request, pk=None):
+        """Lista (GET) ou envia (POST) anexos do chamado.
+
+        O arquivo é validado no AttachmentSerializer. O tipo MIME gravado é o
+        detectado pelo conteúdo, e não o informado pelo navegador.
+        """
         ticket = self.get_object()
         if request.method == "GET":
             return Response(AttachmentSerializer(ticket.attachments.all(), many=True, context={"request": request}).data)
@@ -208,6 +273,7 @@ class TicketViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["get"])
     def history(self, request, pk=None):
+        """Retorna a linha do tempo (histórico) do chamado."""
         history = self.get_object().history.select_related("changed_by")
         return Response(HistorySerializer(history, many=True).data)
 
@@ -215,11 +281,20 @@ class TicketViewSet(viewsets.ModelViewSet):
 @extend_schema(responses={(200, "application/octet-stream"): OpenApiTypes.BINARY})
 @api_view(["GET"])
 def download_attachment(request, pk):
+    """Faz o download de um anexo, verificando se o usuário pode ver o chamado.
+
+    Os arquivos ficam fora de qualquer pasta pública; esta view é o único
+    caminho de acesso. Colaboradores só baixam anexos dos próprios chamados,
+    e anexos de chamados excluídos não ficam disponíveis. Se o anexo não for
+    visível, a resposta é 404, sem revelar que ele existe.
+    """
     visible = Ticket.objects.filter(deleted_at__isnull=True)
     if not is_technician(request.user):
         visible = visible.filter(requester=request.user)
     attachment = get_object_or_404(Attachment.objects.filter(ticket__in=visible), pk=pk)
     try:
+        # as_attachment força o download, com o nome original do arquivo.
         return FileResponse(attachment.file.open("rb"), as_attachment=True, filename=attachment.original_name, content_type=attachment.mime_type)
     except FileNotFoundError as exc:
+        # Registro existe no banco, mas o arquivo sumiu do disco.
         raise Http404 from exc

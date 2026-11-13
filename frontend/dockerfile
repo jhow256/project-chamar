@@ -1,15 +1,20 @@
+# Imagem do frontend React, construída em duas etapas (multi-stage build):
+# o Node é usado só para compilar; a imagem final contém apenas o Nginx e
+# os arquivos gerados.
+
+# Etapa 1: gera os arquivos estáticos da SPA.
 FROM node:22.14.0-alpine3.21 AS build
 WORKDIR /app
+# Copia primeiro os manifestos de dependências para aproveitar o cache do
+# Docker; "npm ci" instala exatamente as versões do package-lock.json.
 COPY package.json package-lock.json ./
 RUN npm ci
+# Copia o código-fonte e gera o build de produção (Vite) na pasta dist/.
 COPY . .
-ARG VITE_API_URL=/api/v1
-ENV VITE_API_URL=$VITE_API_URL
 RUN npm run build
 
+# Etapa 2: Nginx serve a SPA e faz o proxy reverso (configuração montada pelo docker-compose).
 FROM nginx:1.27.4-alpine3.21
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+# Copia apenas o resultado do build para a pasta padrão servida pelo Nginx.
 COPY --from=build /app/dist /usr/share/nginx/html
 EXPOSE 80
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 CMD wget -q -O /dev/null http://127.0.0.1/ || exit 1
-CMD ["nginx", "-g", "daemon off;"]
