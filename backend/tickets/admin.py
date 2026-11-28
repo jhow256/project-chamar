@@ -2,7 +2,7 @@
 
 from django.contrib import admin
 
-from .models import Attachment, Category, Comment, Ticket, TicketHistory
+from .models import Attachment, Category, Comment, DuplicateLink, Ticket, TicketHistory
 
 
 @admin.register(Ticket)
@@ -45,4 +45,24 @@ class TicketHistoryAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         """Impede excluir registros de histórico."""
+        return False
+
+
+@admin.register(DuplicateLink)
+class DuplicateLinkAdmin(admin.ModelAdmin):
+    """Consulta das duplicidades confirmadas, somente leitura.
+
+    As ligações são criadas apenas pela API (confirm-duplicate) e não podem
+    ser incluídas nem excluídas aqui, preservando o registro das confirmações.
+    """
+
+    list_display = ["ticket", "duplicate", "confirmed_by", "created_at"]
+    readonly_fields = ["ticket", "duplicate", "confirmed_by", "created_at"]
+
+    def has_add_permission(self, request):
+        """Impede criar ligações manualmente."""
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        """Impede excluir ligações."""
         return False

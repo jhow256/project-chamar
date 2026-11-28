@@ -1,16 +1,18 @@
-"""Regras de negócio do ciclo de vida (status) dos chamados.
+"""Regras de negócio dos chamados.
 
-Centraliza a máquina de estados do chamado: quais mudanças de status são
-permitidas, quem pode executá-las e o que acontece em cada uma. Toda
-mudança gera um registro imutável no histórico do chamado.
+Centraliza a máquina de estados do chamado (quais mudanças de status são
+permitidas, quem pode executá-las e o que acontece em cada uma) e a
+confirmação de chamados duplicados. Toda mudança gera um registro imutável
+no histórico do chamado.
 """
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from core.exceptions import Conflict
-from .models import Ticket, TicketHistory
+from .algorithms import FINISHED_STATUSES, UnionFind
+from .models import DuplicateLink, Ticket, TicketHistory
 
 # Máquina de estados: para cada status atual, os status para os quais o
 # chamado pode ir. FECHADO e CANCELADO são finais (não há saída).
@@ -92,3 +94,51 @@ def transition(ticket, new_status, user, solution=""):
     # 4) Registra a mudança no histórico imutável do chamado.
     TicketHistory.objects.create(ticket=ticket, previous_status=previous, new_status=new_status, changed_by=user)
     return ticket
+
+
+def load_duplicate_groups():
+    """Monta o Union-Find com todas as ligações de duplicidade confirmadas.
+
+    Cada ligação une dois chamados; chamados ligados direta ou indiretamente
+    (a-b e b-c) terminam no mesmo grupo, sem comparar textos novamente.
+    """
+    groups = UnionFind()
+    for ticket_id, duplicate_id in DuplicateLink.objects.values_list("ticket_id", "duplicate_id"):
+        groups.union(ticket_id, duplicate_id)
+    return groups
+
+
+@transaction.atomic
+def register_duplicate(ticket, duplicate_id, user):
+    """Confirma que o chamado duplicate_id é duplicado de ticket.
+
+    Regras do relatório de algoritmos:
+    - os dois chamados não podem ser o mesmo (HTTP 400);
+    - o chamado indicado como duplicado precisa existir (HTTP 400) e estar
+      ativo, isto é, não resolvido, fechado ou cancelado (HTTP 409);
+    - os chamados não podem já pertencer ao mesmo grupo (HTTP 409).
+    Registra a confirmação no histórico dos dois chamados e retorna a ligação criada.
+    """
+    if duplicate_id == ticket.pk:
+        raise ValidationError({"duplicate_ticket_id": "Um chamado não pode ser duplicado dele mesmo."})
+    # Trava os dois chamados, em ordem de ID para evitar deadlock, para que
+    # confirmações simultâneas envolvendo os mesmos chamados não se sobreponham.
+    locked = {item.pk: item for item in Ticket.objects.select_for_update().filter(pk__in=[ticket.pk, duplicate_id]).order_by("pk")}
+    main = locked[ticket.pk]
+    duplicate = locked.get(duplicate_id)
+    if duplicate is None or duplicate.deleted_at is not None:
+        raise ValidationError({"duplicate_ticket_id": "Chamado indicado como duplicado não encontrado."})
+    if duplicate.status in FINISHED_STATUSES:
+        raise Conflict({"duplicate_ticket_id": "O chamado indicado como duplicado precisa estar ativo (não pode estar resolvido, fechado ou cancelado)."})
+    if load_duplicate_groups().connected(main.pk, duplicate.pk):
+        raise Conflict({"duplicate_ticket_id": "Os chamados já fazem parte do mesmo grupo de duplicados."})
+    try:
+        # Savepoint próprio: se a restrição única falhar, a transação externa continua utilizável.
+        with transaction.atomic():
+            link = DuplicateLink.objects.create(ticket=main, duplicate=duplicate, confirmed_by=user)
+    except IntegrityError as exc:
+        raise Conflict({"duplicate_ticket_id": "Esta duplicidade já foi confirmada."}) from exc
+    details = {"duplicidade": {"chamado_principal": main.number, "chamado_duplicado": duplicate.number}}
+    for item in (main, duplicate):
+        TicketHistory.objects.create(ticket=item, previous_status=item.status, new_status=item.status, changed_by=user, details=details)
+    return link

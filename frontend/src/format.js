@@ -104,6 +104,7 @@ const HISTORY_EVENT_LABELS = {
   atribuicao: 'Responsável atribuído',
   anexo: 'Anexo enviado',
   avaliacao: 'Atendimento avaliado',
+  duplicidade: 'Duplicidade confirmada',
   exclusao_logica: 'Chamado excluído',
   restauracao: 'Chamado restaurado',
 }

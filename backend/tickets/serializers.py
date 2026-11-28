@@ -184,3 +184,9 @@ class TicketSerializer(serializers.ModelSerializer):
         if len(value.strip()) < 10:
             raise serializers.ValidationError("Descreva o problema com pelo menos 10 caracteres, sem incluir dados pessoais sensíveis.")
         return value
+
+
+class ConfirmDuplicateSerializer(serializers.Serializer):
+    """Corpo de POST /tickets/<id>/confirm-duplicate/: o chamado que duplica o chamado da URL."""
+
+    duplicate_ticket_id = serializers.IntegerField(min_value=1)

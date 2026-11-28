@@ -52,18 +52,16 @@ O fechamento automático deve ser agendado diariamente no ambiente de implantaç
 
 ## Algoritmos de triagem e duplicidade
 
-O dashboard técnico inclui duas funcionalidades acadêmicas integradas ao fluxo de chamados:
+Implementação do relatório de algoritmos do projeto, em `backend/tickets/algorithms.py`. As quatro rotas são restritas a técnicos e administradores e podem ser testadas pelo Swagger:
 
-- **Heap (fila de prioridade):** `GET /api/v1/tickets/priority-queue/?limit=8` devolve chamados ativos ordenados por prioridade final (Crítica, Alta, Média, Baixa); em caso de empate, o chamado mais antigo aparece primeiro. O parâmetro `limit` aceita valores de 1 a 50.
-- **Sugestões de duplicidade:** `GET /api/v1/tickets/duplicate-candidates/` calcula sugestões por semelhança de texto entre chamados ativos recentes. As sugestões são apenas candidatas e exigem confirmação da equipe técnica.
-- **Union-Find:** `POST /api/v1/tickets/{id}/confirm-duplicate/` com `{"duplicate_ticket_id": 123}` registra uma relação confirmada; `GET /api/v1/tickets/duplicate-groups/` retorna os grupos conectados usando Union-Find com compressão de caminho e união por tamanho.
+- **Heap (fila de prioridade):** `GET /api/v1/tickets/priority-queue/?limit=10` devolve a fila de atendimento montada com heap. Chamados que ainda precisam de atendimento vêm primeiro, ordenados pela prioridade final (Crítica, Alta, Média, Baixa); na mesma prioridade, o mais recente aparece antes. Resolvidos, fechados e cancelados ficam no fim. Cada item traz `queue_position`. O parâmetro `limit` aceita de 1 a 50 (padrão 10).
+- **Sugestões de duplicidade:** `GET /api/v1/tickets/duplicate-candidates/?limit=10&min_score=0.3` compara título e descrição dos 200 chamados ativos mais recentes pelo coeficiente de Jaccard e devolve os pares mais parecidos, com as palavras em comum. Pares que já estão no mesmo grupo não aparecem. As sugestões nunca são confirmadas automaticamente.
+- **Union-Find:** `POST /api/v1/tickets/{id}/confirm-duplicate/` com `{"duplicate_ticket_id": 123}` confirma que o chamado 123 é duplicado do chamado `{id}`. A API recusa o mesmo chamado nos dois lados, chamado inexistente, chamado indicado como duplicado que já esteja resolvido, fechado ou cancelado, e chamados que já estejam no mesmo grupo. `GET /api/v1/tickets/duplicate-groups/` retorna os grupos conectados, calculados com Union-Find com compressão de caminho e união por tamanho.
 
-A confirmação é registrada para auditoria e as ligações são preservadas. O algoritmo de similaridade não confirma duplicidade automaticamente.
+Cada confirmação fica registrada no histórico dos dois chamados e na auditoria. As ligações são preservadas: o Django Admin só permite consultá-las. Ainda não há tela no frontend para essas rotas.
 
-Após atualizar o projeto, execute as migrações e os testes no backend:
+As migrações são aplicadas automaticamente quando o container do backend inicia:
 
 ```powershell
 docker compose up -d --build
-docker compose exec backend python manage.py migrate
-docker compose exec backend python manage.py test tickets.tests
 ```

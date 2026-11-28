@@ -6,13 +6,15 @@ Regras gerais de visibilidade:
 - chamados excluídos logicamente ficam ocultos, exceto nas ações de
   exclusão e restauração.
 Toda ação relevante gera registro no histórico do chamado e na auditoria.
+As rotas de triagem (fila de prioridade e duplicidade) usam as estruturas
+de dados de tickets/algorithms.py e são restritas a técnicos e administradores.
 """
 
 from django.db import transaction
 from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from drf_spectacular.utils import OpenApiTypes, extend_schema
+from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
 from rest_framework import status, viewsets
 from rest_framework.decorators import action, api_view
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -22,10 +24,32 @@ from rest_framework.response import Response
 from audit.services import audit
 from core.exceptions import Conflict
 from core.permissions import IsTechnician
+from .algorithms import FINISHED_STATUSES, TicketPriorityQueue, find_duplicate_candidates
 from .filters import TicketFilter
 from .models import Attachment, Category, Comment, Ticket, TicketHistory
-from .serializers import AttachmentSerializer, CategorySerializer, CommentSerializer, HistorySerializer, TicketSerializer
-from .services import is_technician, transition
+from .serializers import AttachmentSerializer, CategorySerializer, CommentSerializer, ConfirmDuplicateSerializer, HistorySerializer, TicketSerializer
+from .services import is_technician, load_duplicate_groups, register_duplicate, transition
+
+# Quantidade de chamados ativos mais recentes comparados na busca por possíveis duplicados.
+DUPLICATE_POOL_SIZE = 200
+
+
+def query_number(request, name, default, minimum, maximum, cast=int):
+    """Lê um parâmetro numérico da query string e valida o intervalo permitido.
+
+    Parâmetro ausente usa o valor padrão; valor inválido ou fora do intervalo
+    gera HTTP 400 com a mensagem no nome do parâmetro.
+    """
+    raw = request.query_params.get(name)
+    if raw in (None, ""):
+        return default
+    try:
+        value = cast(raw)
+    except ValueError:
+        value = None
+    if value is None or not minimum <= value <= maximum:
+        raise ValidationError({name: f"Informe um valor entre {minimum} e {maximum}."})
+    return value
 
 
 class CategoryViewSet(viewsets.ModelViewSet):
@@ -59,7 +83,9 @@ class TicketViewSet(viewsets.ModelViewSet):
 
     Além do CRUD (sem DELETE físico), oferece ações extras em
     /tickets/<id>/<ação>/: assign, status, resolve, delete (lógico), restore,
-    rate, comments, attachments e history.
+    rate, comments, attachments, history e confirm-duplicate; e, na coleção,
+    /tickets/priority-queue/, /tickets/duplicate-candidates/ e
+    /tickets/duplicate-groups/.
     """
 
     serializer_class = TicketSerializer
@@ -276,6 +302,111 @@ class TicketViewSet(viewsets.ModelViewSet):
         """Retorna a linha do tempo (histórico) do chamado."""
         history = self.get_object().history.select_related("changed_by")
         return Response(HistorySerializer(history, many=True).data)
+
+    @extend_schema(
+        parameters=[OpenApiParameter("limit", OpenApiTypes.INT, description="Quantidade de chamados retornados (1 a 50, padrão 10).")],
+        responses=OpenApiTypes.OBJECT,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path="priority-queue", permission_classes=[IsTechnician])
+    def priority_queue(self, request):
+        """Fila de atendimento montada com heap (TicketPriorityQueue).
+
+        Chamados que ainda precisam de atendimento vêm primeiro, ordenados pela
+        prioridade final (Crítica, Alta, Média, Baixa) e, no empate, do mais
+        recente para o mais antigo. Resolvidos, fechados e cancelados ficam no
+        fim. Cada item traz queue_position, a posição do chamado na fila, e
+        count informa quantos chamados a fila tem no total.
+        """
+        limit = query_number(request, "limit", default=10, minimum=1, maximum=50)
+        queryset = self.get_queryset()
+        queue = TicketPriorityQueue.from_rows(queryset.values_list("id", "priority", "status", "created_at"))
+        total = len(queue)
+        ordered_ids = queue.take(limit)
+        tickets = queryset.in_bulk(ordered_ids)
+        results = []
+        for position, ticket_id in enumerate(ordered_ids, start=1):
+            item = self.get_serializer(tickets[ticket_id]).data
+            item["queue_position"] = position
+            results.append(item)
+        return Response({"count": total, "results": results})
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("limit", OpenApiTypes.INT, description="Quantidade de pares retornados (1 a 50, padrão 10)."),
+            OpenApiParameter("min_score", OpenApiTypes.FLOAT, description="Semelhança mínima, de 0.1 a 1 (padrão 0.3)."),
+        ],
+        responses=OpenApiTypes.OBJECT,
+        filters=False,
+    )
+    @action(detail=False, methods=["get"], url_path="duplicate-candidates", permission_classes=[IsTechnician])
+    def duplicate_candidates(self, request):
+        """Sugere pares de chamados ativos com textos parecidos (possíveis duplicados).
+
+        Compara título e descrição dos chamados ativos mais recentes pelo
+        coeficiente de Jaccard. Pares que já estão no mesmo grupo de
+        duplicados não aparecem. Nada é confirmado automaticamente: em cada
+        par, "ticket" é o chamado mais antigo e "possible_duplicate" o mais
+        recente, prontos para /tickets/<ticket>/confirm-duplicate/.
+        """
+        limit = query_number(request, "limit", default=10, minimum=1, maximum=50)
+        min_score = query_number(request, "min_score", default=0.3, minimum=0.1, maximum=1.0, cast=float)
+        recent_active = self.get_queryset().exclude(status__in=FINISHED_STATUSES).order_by("-created_at")[:DUPLICATE_POOL_SIZE]
+        tickets = {ticket.pk: ticket for ticket in recent_active}
+        documents = [(ticket_id, f"{ticket.title} {ticket.description}") for ticket_id, ticket in tickets.items()]
+        pairs = find_duplicate_candidates(documents, min_score, skip_pair=load_duplicate_groups().connected)
+        results = [
+            {
+                "score": round(score, 2),
+                "common_terms": common_terms,
+                "ticket": self.get_serializer(tickets[older_id]).data,
+                "possible_duplicate": self.get_serializer(tickets[newer_id]).data,
+            }
+            for older_id, newer_id, score, common_terms in pairs[:limit]
+        ]
+        return Response({"count": len(pairs), "results": results})
+
+    @extend_schema(request=ConfirmDuplicateSerializer, responses={201: OpenApiTypes.OBJECT})
+    @action(detail=True, methods=["post"], url_path="confirm-duplicate", permission_classes=[IsTechnician])
+    @transaction.atomic
+    def confirm_duplicate(self, request, pk=None):
+        """Confirma que outro chamado é duplicado deste, criando uma ligação do Union-Find.
+
+        Corpo: {"duplicate_ticket_id": <id>}. As validações ficam em
+        services.register_duplicate. Retorna a ligação criada e o grupo
+        resultante (IDs em ordem crescente).
+        """
+        ticket = self.get_object()
+        serializer = ConfirmDuplicateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        link = register_duplicate(ticket, serializer.validated_data["duplicate_ticket_id"], request.user)
+        audit(request, "TICKET_DUPLICATE_CONFIRMED", f"ticket:{ticket.pk}", {"duplicado": link.duplicate_id})
+        group = next(members for members in load_duplicate_groups().groups() if ticket.pk in members)
+        return Response(
+            {"id": link.pk, "ticket_id": ticket.pk, "duplicate_ticket_id": link.duplicate_id, "confirmed_by_name": request.user.name, "created_at": link.created_at, "group": group},
+            status=status.HTTP_201_CREATED,
+        )
+
+    @extend_schema(responses=OpenApiTypes.OBJECT, filters=False)
+    @action(detail=False, methods=["get"], url_path="duplicate-groups", permission_classes=[IsTechnician])
+    def duplicate_groups(self, request):
+        """Grupos de chamados confirmados como duplicados, calculados com Union-Find.
+
+        Cada grupo traz main_ticket_id (o chamado mais antigo), size e os
+        chamados em ordem de abertura. Chamados excluídos logicamente não são
+        exibidos, mas continuam ligando os demais membros do grupo.
+        """
+        groups = load_duplicate_groups().groups()
+        tickets = self.get_queryset().in_bulk([ticket_id for group in groups for ticket_id in group])
+        results = []
+        for group in groups:
+            visible = [tickets[ticket_id] for ticket_id in group if ticket_id in tickets]
+            if len(visible) < 2:
+                continue
+            results.append({"main_ticket_id": visible[0].pk, "size": len(visible), "tickets": self.get_serializer(visible, many=True).data})
+        # Grupos maiores primeiro; no empate, os mais recentes.
+        results.sort(key=lambda group: (-group["size"], -group["main_ticket_id"]))
+        return Response({"count": len(results), "results": results})
 
 
 @extend_schema(responses={(200, "application/octet-stream"): OpenApiTypes.BINARY})

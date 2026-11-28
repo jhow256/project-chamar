@@ -196,3 +196,30 @@ class TicketHistory(models.Model):
     def delete(self, *args, **kwargs):
         """Impede a exclusão de registros do histórico."""
         raise ValueError("O histórico é imutável.")
+
+
+class DuplicateLink(models.Model):
+    """Confirmação, feita por um técnico, de que um chamado duplica outro.
+
+    Cada registro é uma ligação (aresta) entre dois chamados. Os grupos de
+    duplicados são os conjuntos de chamados conectados por essas ligações,
+    calculados com Union-Find em tickets/algorithms.py. A API não edita nem
+    apaga ligações, preservando o registro das confirmações.
+    """
+
+    # Chamado principal (o da URL em /tickets/<id>/confirm-duplicate/).
+    ticket = models.ForeignKey(Ticket, on_delete=models.PROTECT, related_name="duplicate_links_as_main")
+    # Chamado confirmado como duplicado do principal.
+    duplicate = models.ForeignKey(Ticket, on_delete=models.PROTECT, related_name="duplicate_links_as_duplicate")
+    confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="confirmed_duplicates")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        """Ordem cronológica e restrições de integridade verificadas pelo PostgreSQL."""
+
+        ordering = ["created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["ticket", "duplicate"], name="tickets_duplicate_link_unique"),
+            # Um chamado não pode ser duplicado dele mesmo.
+            models.CheckConstraint(condition=~models.Q(ticket=models.F("duplicate")), name="tickets_duplicate_link_distinct"),
+        ]
