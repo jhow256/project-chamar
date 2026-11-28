@@ -1,41 +1,58 @@
+# Orquestração dos containers da aplicação Chamar.
+# Sobe três serviços: banco PostgreSQL (db), API Django (backend) e Nginx
+# (nginx), que serve o frontend React e encaminha as chamadas da API.
+# Os valores ${...} vêm do arquivo .env na raiz do projeto.
 services:
+  # Banco de dados PostgreSQL.
   db:
     image: postgres:16.6-alpine3.20
+    # Reinicia automaticamente em caso de falha, exceto se parado manualmente.
     restart: unless-stopped
+    # Cria o banco e o usuário na primeira inicialização.
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    # Publica o banco apenas no localhost da máquina (porta 5433), para
+    # ferramentas de administração; não fica acessível pela rede externa.
     ports:
       - "127.0.0.1:5433:5432"
+    # Volume nomeado: os dados persistem mesmo se o container for recriado.
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    # Considera o banco pronto só quando ele aceita conexões; o backend
+    # espera por este estado antes de iniciar.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 12
 
+  # API Django servida pelo Gunicorn (imagem construída de backend/dockerfile).
   backend:
-    build:
-      context: ./backend
-      dockerfile: dockerfile
+    build: ./backend
     restart: unless-stopped
+    # Carrega as variáveis do .env (chave secreta, senhas, flags etc.).
     env_file: .env
+    # Variáveis específicas da execução em Docker, que têm prioridade sobre o .env.
     environment:
+      # "db" é o nome do serviço do banco na rede interna do Docker.
       POSTGRES_HOST: db
       POSTGRES_PORT: 5432
-      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,backend
-      CORS_ALLOWED_ORIGINS: http://localhost,http://127.0.0.1,http://localhost:5173,http://127.0.0.1:5173
-      CSRF_TRUSTED_ORIGINS: http://localhost,http://127.0.0.1,http://localhost:5173,http://127.0.0.1:5173
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1
+      CORS_ALLOWED_ORIGINS: http://localhost,http://127.0.0.1
+      CSRF_TRUSTED_ORIGINS: http://localhost,http://127.0.0.1
+      # O backend só recebe tráfego pelo Nginx, que informa o IP real do cliente.
+      TRUST_X_FORWARDED_FOR: "1"
+    # Só inicia depois que o healthcheck do banco indicar que ele está pronto.
     depends_on:
       db:
         condition: service_healthy
-    ports:
-      - "127.0.0.1:8001:8000"
+    # Volume para os anexos dos chamados (MEDIA_ROOT), preservados entre recriações.
     volumes:
       - media_data:/app/private_media
-      - static_data:/app/staticfiles
+    # Chama o endpoint /api/v1/health/, que também testa a conexão com o banco.
+    # start_period dá tempo para as migrations rodarem antes de contar falhas.
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/', timeout=3)"]
       interval: 15s
@@ -43,20 +60,24 @@ services:
       retries: 10
       start_period: 20s
 
-  frontend:
-    build:
-      context: ./frontend
-      dockerfile: dockerfile
-      args:
-        VITE_API_URL: /api/v1
+  # Nginx: serve o build do React e atua como proxy reverso para o backend.
+  # A imagem é construída a partir de frontend/dockerfile.
+  nginx:
+    build: ./frontend
     restart: unless-stopped
+    # Só inicia quando a API estiver saudável, evitando erros 502 na subida.
     depends_on:
       backend:
         condition: service_healthy
+    # Único serviço exposto ao usuário: porta 80 do localhost.
     ports:
       - "127.0.0.1:80:80"
+    # Monta a configuração do Nginx como somente leitura (ro); alterações
+    # no arquivo valem após reiniciar o container, sem reconstruir a imagem.
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
 
+# Volumes nomeados gerenciados pelo Docker (dados do banco e anexos).
 volumes:
   postgres_data:
   media_data:
-  static_data:

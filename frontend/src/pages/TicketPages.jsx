@@ -2,7 +2,7 @@
  * Páginas de chamados: lista com filtros e exportação, abertura de novo chamado
  * e detalhe do chamado (conversa, anexos, histórico, informações e ações).
  */
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   api, downloadFile, fetchActiveCatalog, fetchAllPages, fetchList, findAttachmentProblem, uploadAttachments, useAction, useResource,
@@ -12,7 +12,7 @@ import {
   PRIORITIES, TICKET_STATUS, catalogOptions, describeHistoryEntry, formatDateTime, initials, isTechnician, optionsFrom, priorityLabel, statusLabel,
 } from '../format'
 import {
-  ActionFeedback, Alert, DataTable, DialogForm, EmptyState, Modal, PageHeader, PageSkeleton, Pagination, Panel, PriorityBadge,
+  ActionFeedback, Alert, DataTable, DateField, DialogForm, EmptyState, Modal, PageHeader, PageSkeleton, Pagination, Panel, PriorityBadge,
   SelectField, StatusBadge, TextField,
 } from '../components/common'
 import { IconDownload, IconPaperclip, IconPlus, IconSearch } from '../components/icons'
@@ -79,6 +79,12 @@ function useTicketFilters() {
 function SearchInput({ value, onSearch }) {
   const [text, setText] = useState(value)
   const pendingSearch = useRef(null)
+  // Ao sair da tela (ou ser recriado por "Limpar filtros"), descarta a busca ainda agendada,
+  // para que ela não reaplique um texto que já foi limpo.
+  useEffect(() => {
+    const pending = pendingSearch
+    return () => clearTimeout(pending.current)
+  }, [])
   // A cada tecla, cancela a busca agendada e agenda uma nova.
   const handleChange = (event) => {
     const nextText = event.target.value
@@ -131,6 +137,9 @@ export function TicketListPage() {
   const { user } = useAuth()
   const showTeamColumns = isTechnician(user)
   const { filters, page, activeFilters, setFilter, setPage, clearFilters } = useTicketFilters()
+  // A busca e as datas guardam o texto digitado dentro do próprio campo. Esta versão
+  // muda a cada "Limpar filtros" e, usada como chave, recria esses campos vazios.
+  const [filterInputsVersion, setFilterInputsVersion] = useState(0)
   const exportAction = useAction()
   // Os filtros viram texto para servir de dependência do useResource:
   // um objeto novo a cada renderização dispararia recargas sem necessidade.
@@ -160,6 +169,19 @@ export function TicketListPage() {
   const filterSelect = (name, label, selectOptions) => (
     <SelectField label={label} options={selectOptions} placeholder="Todos" value={filters[name]} onChange={(event) => setFilter(name, event.target.value)} />
   )
+  /**
+   * O DateField avisa a cada tecla: 'AAAA-MM-DD' com a data completa e válida, ou '' enquanto
+   * incompleta. Só atualiza a URL quando o valor muda, para não refazer a busca nem voltar à
+   * primeira página a cada dígito.
+   */
+  const setDateFilter = (name, isoDate) => {
+    if (isoDate !== filters[name]) setFilter(name, isoDate)
+  }
+  /** Limpa os filtros da URL e recria os campos de texto (busca e datas) vazios. */
+  const clearAllFilters = () => {
+    clearFilters()
+    setFilterInputsVersion((version) => version + 1)
+  }
   /** Exporta todos os chamados que atendem aos filtros atuais (todas as páginas, não só a visível). */
   const exportTickets = () => exportAction.run(async () => exportTicketsAsCsv(await fetchAllPages('/tickets/', activeFilters), showTeamColumns))
 
@@ -184,17 +206,17 @@ export function TicketListPage() {
       />
       {/* Barra de filtros: busca por texto, seleções e intervalo de datas. */}
       <Panel className="filter-bar">
-        <SearchInput value={filters.search} onSearch={(text) => setFilter('search', text)} />
+        <SearchInput key={`busca-${filterInputsVersion}`} value={filters.search} onSearch={(text) => setFilter('search', text)} />
         <div className="filter-grid">
           {filterSelect('status', 'Status', optionsFrom(TICKET_STATUS))}
           {filterSelect('priority', 'Prioridade', PRIORITY_OPTIONS)}
           {filterSelect('category', 'Categoria', catalogOptions(options.categories))}
           {showTeamColumns && filterSelect('sector', 'Setor', catalogOptions(options.sectors))}
           {showTeamColumns && filterSelect('technician', 'Técnico', catalogOptions(options.technicians))}
-          <TextField label="De" type="date" value={filters.data_inicio} onChange={(event) => setFilter('data_inicio', event.target.value)} />
-          <TextField label="Até" type="date" value={filters.data_fim} onChange={(event) => setFilter('data_fim', event.target.value)} />
+          <DateField key={`de-${filterInputsVersion}`} label="De" value={filters.data_inicio} onChange={(isoDate) => setDateFilter('data_inicio', isoDate)} />
+          <DateField key={`ate-${filterInputsVersion}`} label="Até" value={filters.data_fim} onChange={(isoDate) => setDateFilter('data_fim', isoDate)} />
         </div>
-        <button type="button" className="btn small" onClick={clearFilters}>Limpar filtros</button>
+        <button type="button" className="btn small" onClick={clearAllFilters}>Limpar filtros</button>
       </Panel>
       <Alert>{ticketPage.error || exportAction.error}</Alert>
       {/* Resultado: esqueleto na primeira carga, mensagem se não houver chamados, ou tabela com paginação. */}

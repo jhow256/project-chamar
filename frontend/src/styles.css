@@ -228,7 +228,8 @@ small { color: var(--muted); }
   background: var(--surface);
   transition: border-color 0.15s, box-shadow 0.15s;
 }
-.field textarea { resize: vertical; }
+/* Tamanho fixo: o usuário não pode redimensionar as áreas de texto (o texto longo ganha rolagem). */
+.field textarea { resize: none; }
 .field input[type="file"] { padding: 0.45rem; }
 /* Foco: troca o contorno padrão por borda colorida e um halo suave. */
 .field input:focus,

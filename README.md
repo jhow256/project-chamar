@@ -1,54 +1,64 @@
 # Chamar — Sistema de Chamados de TI
 
-Sistema completo com React, Django REST Framework e PostgreSQL, implementado conforme `documentacao-sistema-chamados-ti (1).md`.
+Projeto acadêmico (TCC). A identidade visual é própria: não usa marcas, brasões ou logotipos de terceiros.
+
+React + Django REST Framework + PostgreSQL, servidos por um Nginx que atua como proxy reverso.
+
+## Arquitetura
+
+```
+navegador ──► nginx (:80) ──► /api/, /admin/, /static/ ──► backend Django (Gunicorn :8000) ──► PostgreSQL
+                  └─────────► demais caminhos ──► SPA React (arquivos estáticos)
+```
+
+- `nginx/nginx.conf`: proxy reverso, único ponto de entrada. O backend não expõe porta.
+- `frontend/`: SPA React. O build gera os estáticos, que a imagem do Nginx serve.
+- `backend/`: API Django em `/api/v1/`, Django Admin em `/admin/`.
 
 ## Acesso
 
 - Aplicação: http://localhost
-- API: http://localhost:8001/api/v1/
-- Swagger: http://localhost:8001/api/docs/
-- Django Admin: http://localhost:8001/admin/
-- PostgreSQL: `localhost:5433`, banco `chamar`, usuário definido no `.env`
-
-A porta 5433 é usada porque já existe outro PostgreSQL ocupando a 5432 nesta máquina. A API usa 8001 porque a porta 8000 também já estava ocupada. Pelo endereço principal `http://localhost`, a interface encaminha `/api` internamente e funciona sem configuração adicional.
+- Swagger: http://localhost/api/docs/
+- Django Admin: http://localhost/admin/
+- PostgreSQL: `localhost:5433` (a porta 5432 já estava ocupada nesta máquina)
 
 ## Contas iniciais
 
-Senha temporária comum: `Chamar@2026!`. Troque-a antes de uso fora do ambiente local.
+Senha temporária comum: `Chamar@2026!`. Troque-a antes de usar fora do ambiente local.
 
 - Administrador: `admin@chamar.local`
 - Colaborador: `colaborador@chamar.local`
-- Técnicos: endereços no formato `nome.sobrenome@chamar.local`, incluindo `rafael.santos@chamar.local`
+- Técnicos: `nome.sobrenome@chamar.local`, como `rafael.santos@chamar.local`
 
 ## Execução
 
 ```powershell
+copy .env.example .env   # preencha os valores na primeira vez
 docker compose up -d --build
 docker compose ps
-docker compose logs --tail=100 backend
 ```
 
-Para parar sem apagar o banco:
+Para parar sem apagar o banco: `docker compose down`. Não use `docker compose down -v`, que apaga os volumes de dados.
 
-```powershell
-docker compose down
-```
+## Desenvolvimento do frontend
 
-Os dados ficam em volumes Docker persistentes. Não use `docker compose down -v` se quiser preservá-los.
+Com o Docker rodando, `cd frontend; npm run dev` abre a SPA em http://localhost:5173. O Vite encaminha `/api`, `/admin` e `/static` para o Nginx.
 
-## Desenvolvimento
+## Regras de segurança
 
-Frontend: `cd frontend; npm run dev`. Backend nativo: configure `backend/.env` e execute `backend\.venv\Scripts\python.exe manage.py runserver 8001`. O PostgreSQL do Compose permanece disponível em `localhost:5433`.
+- **Bloqueio de login:** após `LOGIN_MAX_ATTEMPTS` (5) falhas, o IP fica bloqueado por `LOGIN_BLOCK_MINUTES` (20) minutos e recebe `429`. O IP é gravado só como hash. Para liberar manualmente, use "Tentativas de login" no Django Admin.
+- **Sessão:** o token de acesso fica em memória. A renovação usa um cookie HttpOnly.
+- **Anexos:** PNG, JPG ou PDF de até 5 MB, com validação do conteúdo real.
 
 ## Operação
 
-- Seed idempotente: `docker compose exec backend python manage.py seed_initial_data`
-- Fechamento automático: `docker compose exec backend python manage.py close_resolved --days 5`
-- Criar superusuário adicional: `docker compose exec backend python manage.py createsuperuser`
-- Validar Django: `docker compose exec backend python manage.py check`
-- Build frontend: `cd frontend; npm run lint; npm run build`
+- Seed (idempotente): `docker compose exec backend python manage.py seed_initial_data`
+- Chamados de exemplo para o dashboard: `docker compose exec backend python manage.py seed_demo_tickets`. Use `--recriar` para gerar de novo com datas atuais e `--remover` para apagá-los.
+- Fechamento automático: `docker compose exec backend python manage.py close_resolved --days 5`. Agende essa execução diariamente.
+- Superusuário: `docker compose exec backend python manage.py createsuperuser`
+- Lint e build do frontend: `cd frontend; npm run lint; npm run build`
 
-O fechamento automático deve ser agendado diariamente no ambiente de implantação. Segredos reais ficam nos arquivos `.env`, que estão ignorados pelo Git; os `.env.example` contêm apenas placeholders.
+Os segredos ficam no `.env`, ignorado pelo Git. O `.env.example` contém só valores de exemplo.
 
 ## Algoritmos de triagem e duplicidade
 
