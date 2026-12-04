@@ -61,3 +61,6 @@ Desktop.ini
 *.key
 *.p12
 *.pfx
+
+# Cópias de segurança geradas pelo serviço "backup" (dados reais: nunca versionar)
+/backups/

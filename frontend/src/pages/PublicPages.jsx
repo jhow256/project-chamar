@@ -1,9 +1,9 @@
 /**
- * Páginas públicas, acessíveis sem login: login, recuperação de senha,
+ * Páginas públicas, acessíveis sem login: login, recuperação e redefinição de senha,
  * política de privacidade e a página de erro (endereço inexistente ou sem permissão).
  */
 import { useRef, useState } from 'react'
-import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { motion, useAnimationControls } from 'motion/react'
 import { api, useAction } from '../api'
 import { useAuth } from '../auth'
@@ -217,6 +217,61 @@ export function PasswordResetPage() {
         <form className="form-stack" onSubmit={requestReset}>
           <TextField label="E-mail" icon={IconMail} type="email" value={email} onChange={(event) => setEmail(event.target.value)} required autoFocus />
           <button className="btn primary block" disabled={resetRequest.busy}>{resetRequest.busy ? 'Enviando…' : 'Enviar instruções'}</button>
+        </form>
+      )}
+      <Link className="back-link" to="/login">← Voltar para o login</Link>
+    </PublicPage>
+  )
+}
+
+/**
+ * Página de redefinição de senha, aberta pelo link enviado por e-mail
+ * (/redefinir-senha?uid=...&token=...). Envia o identificador, o token e a nova
+ * senha à API, que confere o token e aplica as mesmas regras de força de senha
+ * do cadastro. O token deixa de valer assim que a senha é trocada.
+ */
+export function PasswordResetConfirmPage() {
+  const [searchParams] = useSearchParams()
+  const userId = searchParams.get('uid') ?? ''
+  const token = searchParams.get('token') ?? ''
+  const [password, setPassword] = useState('')
+  const [confirmation, setConfirmation] = useState('')
+  const resetConfirm = useAction()
+
+  /** Confere se as duas senhas digitadas são iguais e envia a nova senha. */
+  const confirmReset = (event) => {
+    event.preventDefault()
+    if (password !== confirmation) {
+      resetConfirm.setError('As senhas digitadas não são iguais.')
+      return
+    }
+    resetConfirm.run(
+      () => api.post('/auth/password-reset/confirm/', { user_id: userId, token, new_password: password }),
+      'Senha redefinida com sucesso. Você já pode entrar com a nova senha.',
+    )
+  }
+
+  // Link incompleto (sem identificador ou token): orienta a pedir um novo.
+  if (!userId || !token) {
+    return (
+      <PublicPage>
+        <h1>Link inválido</h1>
+        <p>O link de redefinição está incompleto ou expirou. Solicite um novo pela página de recuperação de senha.</p>
+        <Link className="btn primary block" to="/recuperar-senha">Solicitar novo link</Link>
+      </PublicPage>
+    )
+  }
+
+  return (
+    <PublicPage>
+      <h1>Criar nova senha</h1>
+      <p>Use pelo menos 10 caracteres, evitando senhas comuns ou parecidas com seus dados.</p>
+      <ActionFeedback action={resetConfirm} />
+      {resetConfirm.notice ? <Link className="btn primary block" to="/login">Ir para o login</Link> : (
+        <form className="form-stack" onSubmit={confirmReset}>
+          <PasswordField label="Nova senha" minLength={10} value={password} onChange={(event) => setPassword(event.target.value)} required autoFocus autoComplete="new-password" />
+          <PasswordField label="Confirme a nova senha" minLength={10} value={confirmation} onChange={(event) => setConfirmation(event.target.value)} required autoComplete="new-password" />
+          <button className="btn primary block" disabled={resetConfirm.busy}>{resetConfirm.busy ? 'Salvando…' : 'Redefinir senha'}</button>
         </form>
       )}
       <Link className="back-link" to="/login">← Voltar para o login</Link>

@@ -22,10 +22,11 @@ import { NavbarAction } from '../components/Layout'
 // - TICKETS_PER_PAGE: chamados exibidos por página.
 // - SEARCH_DEBOUNCE_MS: pausa na digitação antes de aplicar a busca.
 // - TICKET_FILTERS: nomes dos filtros guardados na URL (os mesmos aceitos pela API).
+//   "excluidos=1" abre a lixeira (só técnicos e administradores; a API ignora para os demais).
 // - PRIORITY_OPTIONS: opções de prioridade para os campos de seleção.
 const TICKETS_PER_PAGE = 10
 const SEARCH_DEBOUNCE_MS = 300
-const TICKET_FILTERS = ['search', 'status', 'priority', 'category', 'sector', 'technician', 'data_inicio', 'data_fim']
+const TICKET_FILTERS = ['search', 'status', 'priority', 'category', 'sector', 'technician', 'data_inicio', 'data_fim', 'excluidos']
 const PRIORITY_OPTIONS = optionsFrom(PRIORITIES)
 
 /** Coloca o botão "Novo chamado" na navbar (ver NavbarAction em Layout.jsx). */
@@ -141,6 +142,10 @@ export function TicketListPage() {
   // muda a cada "Limpar filtros" e, usada como chave, recria esses campos vazios.
   const [filterInputsVersion, setFilterInputsVersion] = useState(0)
   const exportAction = useAction()
+  // Lixeira: lista os chamados excluídos logicamente, com o botão "Restaurar".
+  const inTrash = showTeamColumns && filters.excluidos === '1'
+  // Começa com a mensagem enviada pela página anterior (ex.: "Chamado movido para a Lixeira").
+  const restoreAction = useAction(useLocation().state?.notice)
   // Os filtros viram texto para servir de dependência do useResource:
   // um objeto novo a cada renderização dispararia recargas sem necessidade.
   const filterKey = JSON.stringify(activeFilters)
@@ -182,6 +187,12 @@ export function TicketListPage() {
     clearFilters()
     setFilterInputsVersion((version) => version + 1)
   }
+  /** Restaura um chamado da lixeira; ele volta para a fila com o status que tinha. */
+  const restoreTicket = async (ticket) => {
+    if (await restoreAction.run(() => api.post(`/tickets/${ticket.id}/restore/`), `Chamado ${ticket.number} restaurado.`)) ticketPage.reload()
+  }
+  /** Alterna entre a fila normal e a lixeira (os demais filtros continuam valendo). */
+  const toggleTrash = () => setFilter('excluidos', inTrash ? '' : '1')
   /** Exporta todos os chamados que atendem aos filtros atuais (todas as páginas, não só a visível). */
   const exportTickets = () => exportAction.run(async () => exportTicketsAsCsv(await fetchAllPages('/tickets/', activeFilters), showTeamColumns))
 
@@ -194,16 +205,31 @@ export function TicketListPage() {
     { header: 'Status', render: (ticket) => <StatusBadge status={ticket.status} /> },
     { header: 'Atualização', render: (ticket) => formatDateTime(ticket.updated_at) },
   ]
+  // Na lixeira o detalhe não abre (o chamado está excluído): mostra a data da exclusão e o botão de restaurar.
+  const trashColumns = [
+    { header: 'Chamado', render: (ticket) => <span className="ticket-link"><strong>{ticket.number}</strong><span>{ticket.title}</span></span> },
+    { header: 'Setor / solicitante', render: (ticket) => <><strong>{ticket.sector_name}</strong><small>{ticket.requester_name}</small></> },
+    { header: 'Status', render: (ticket) => <StatusBadge status={ticket.status} /> },
+    { header: 'Excluído em', render: (ticket) => formatDateTime(ticket.deleted_at) },
+    { header: 'Ações', render: (ticket) => <button type="button" className="btn small" disabled={restoreAction.busy} onClick={() => restoreTicket(ticket)}>Restaurar</button> },
+  ]
 
   return (
     <>
       <NewTicketNavbarAction />
       {/* Cabeçalho: título conforme o perfil e botão de exportação CSV. */}
       <PageHeader
-        title={showTeamColumns ? 'Fila de chamados' : 'Meus chamados'}
-        description={showTeamColumns ? 'Todas as solicitações de suporte dos setores.' : 'Acompanhe suas solicitações e converse com a equipe de TI.'}
-        actions={<button type="button" className="btn" onClick={exportTickets} disabled={exportAction.busy}><IconDownload width={16} height={16} /> {exportAction.busy ? 'Exportando…' : 'Exportar CSV'}</button>}
+        title={inTrash ? 'Lixeira' : showTeamColumns ? 'Fila de chamados' : 'Meus chamados'}
+        description={inTrash ? 'Chamados excluídos logicamente. Eles continuam no banco e podem ser restaurados.'
+          : showTeamColumns ? 'Todas as solicitações de suporte dos setores.' : 'Acompanhe suas solicitações e converse com a equipe de TI.'}
+        actions={(
+          <>
+            {showTeamColumns && <button type="button" className="btn" onClick={toggleTrash}>{inTrash ? '← Voltar à fila' : 'Lixeira'}</button>}
+            <button type="button" className="btn" onClick={exportTickets} disabled={exportAction.busy}><IconDownload width={16} height={16} /> {exportAction.busy ? 'Exportando…' : 'Exportar CSV'}</button>
+          </>
+        )}
       />
+      <ActionFeedback action={restoreAction} />
       {/* Barra de filtros: busca por texto, seleções e intervalo de datas. */}
       <Panel className="filter-bar">
         <SearchInput key={`busca-${filterInputsVersion}`} value={filters.search} onSearch={(text) => setFilter('search', text)} />
@@ -221,10 +247,10 @@ export function TicketListPage() {
       <Alert>{ticketPage.error || exportAction.error}</Alert>
       {/* Resultado: esqueleto na primeira carga, mensagem se não houver chamados, ou tabela com paginação. */}
       {ticketPage.loading && !ticketPage.data ? <PageSkeleton /> : tickets.length === 0
-        ? <EmptyState title="Nenhum chamado encontrado" description="Ajuste os filtros ou registre uma nova solicitação." />
+        ? <EmptyState title={inTrash ? 'Lixeira vazia' : 'Nenhum chamado encontrado'} description={inTrash ? 'Nenhum chamado excluído.' : 'Ajuste os filtros ou registre uma nova solicitação.'} />
         : (
           <Panel className="table-panel">
-            <DataTable columns={columns} rows={tickets} />
+            <DataTable columns={inTrash ? trashColumns : columns} rows={tickets} />
             <Pagination page={page} totalPages={totalPages} totalItems={totalTickets} onChange={setPage} />
           </Panel>
         )}
@@ -510,6 +536,7 @@ function RateDialog({ open, onClose, onRate, busy }) {
 export function TicketDetailPage() {
   const { id: ticketId } = useParams()
   const location = useLocation()
+  const navigate = useNavigate()
   const { user } = useAuth()
   const canEditClassification = isTechnician(user)
   // Começa com a mensagem enviada pela página anterior (ex.: "Chamado criado com sucesso").
@@ -552,6 +579,16 @@ export function TicketDetailPage() {
     downloadFile(data, attachment.original_name, attachment.mime_type)
   })
   const closeDialog = () => setOpenDialog('')
+  /**
+   * Exclusão lógica (só técnicos e administradores): o chamado sai das listas e do
+   * dashboard, mas continua no banco e pode ser restaurado pela Lixeira.
+   */
+  const deleteTicket = async () => {
+    if (!window.confirm(`Excluir o chamado ${ticket.number}? Ele irá para a Lixeira e poderá ser restaurado.`)) return
+    if (await ticketAction.run(() => api.post(`${ticketPath}/delete/`))) {
+      navigate('/chamados?excluidos=1', { state: { notice: `Chamado ${ticket.number} movido para a Lixeira.` } })
+    }
+  }
 
   return (
     <>
@@ -609,6 +646,9 @@ export function TicketDetailPage() {
                 {action.label}
               </button>
             ))}
+            {canEditClassification && (
+              <button type="button" className="btn block danger" disabled={ticketAction.busy} onClick={deleteTicket}>Excluir chamado</button>
+            )}
           </Panel>
         </aside>
       </div>

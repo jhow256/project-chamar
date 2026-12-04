@@ -6,6 +6,7 @@ além de validar os dados recebidos (e-mail, setor e força da senha).
 
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
+from rest_framework.validators import UniqueValidator
 from .models import Consent, User
 
 
@@ -19,6 +20,10 @@ class UserSerializer(serializers.ModelSerializer):
     # Nome do setor exibido junto ao ID, para o frontend não precisar de outra consulta.
     sector_name = serializers.CharField(source="sector.name", read_only=True)
     password = serializers.CharField(write_only=True, required=True, validators=[validate_password])
+    # A unicidade é conferida sem diferenciar maiúsculas de minúsculas. O
+    # validador padrão comparava o texto exato antes de validate_email
+    # normalizar o valor, e "Ana@X" passava até estourar a restrição do banco (erro 500).
+    email = serializers.EmailField(max_length=254, validators=[UniqueValidator(queryset=User.objects.all(), lookup="iexact", message="Já existe um usuário com este e-mail.")])
 
     class Meta:
         """Campos expostos e campos que o cliente não pode alterar."""

@@ -27,6 +27,7 @@ from core.permissions import IsTechnician
 from .algorithms import FINISHED_STATUSES, TicketPriorityQueue, find_duplicate_candidates
 from .filters import TicketFilter
 from .models import Attachment, Category, Comment, Ticket, TicketHistory
+from .notifications import notify_assignment, notify_comment, notify_created
 from .serializers import AttachmentSerializer, CategorySerializer, CommentSerializer, ConfirmDuplicateSerializer, HistorySerializer, TicketSerializer
 from .services import is_technician, load_duplicate_groups, register_duplicate, transition
 
@@ -106,6 +107,10 @@ class TicketViewSet(viewsets.ModelViewSet):
         # Excluir e restaurar precisam encontrar também os chamados já excluídos.
         if self.action in ("delete", "restore"):
             return qs if privileged else qs.filter(requester=user)
+        # Lixeira: com ?excluidos=1, técnicos e administradores listam apenas os
+        # chamados excluídos logicamente, para poder restaurá-los.
+        if self.action == "list" and privileged and self.request.query_params.get("excluidos") in ("1", "true"):
+            return qs.filter(deleted_at__isnull=False)
         # Nas demais ações, chamados excluídos logicamente ficam ocultos.
         qs = qs.filter(deleted_at__isnull=True)
         return qs if privileged else qs.filter(requester=user)
@@ -123,6 +128,14 @@ class TicketViewSet(viewsets.ModelViewSet):
         ticket = serializer.save(requester=self.request.user, sector=self.request.user.sector)
         TicketHistory.objects.create(ticket=ticket, previous_status="", new_status=Ticket.Status.OPEN, changed_by=self.request.user, details={"urgencia_percebida": ticket.urgency_perceived, "prioridade_final": ticket.priority})
         audit(self.request, "TICKET_CREATED", f"ticket:{ticket.pk}")
+        # O número do chamado é gerado no save(); recarrega para usá-lo no e-mail.
+        ticket.refresh_from_db(fields=["number"])
+        notify_created(ticket)
+
+    @extend_schema(parameters=[OpenApiParameter("excluidos", OpenApiTypes.BOOL, description="Somente técnicos/administradores: lista apenas os chamados excluídos logicamente (lixeira).")])
+    def list(self, request, *args, **kwargs):
+        """Lista paginada dos chamados visíveis ao usuário, com filtros, busca e ordenação."""
+        return super().list(request, *args, **kwargs)
 
     @transaction.atomic
     def perform_update(self, serializer):
@@ -176,6 +189,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         ticket.save(update_fields=["technician", "updated_at"])
         # Registra no histórico quem era o técnico anterior e quem assumiu.
         TicketHistory.objects.create(ticket=ticket, previous_status=ticket.status, new_status=ticket.status, changed_by=request.user, details={"atribuicao": {"anterior": str(previous_id) if previous_id else None, "novo": str(request.user.id)}})
+        notify_assignment(ticket, request.user)
         if ticket.status == Ticket.Status.OPEN:
             ticket = transition(ticket, Ticket.Status.IN_PROGRESS, request.user)
         audit(request, "TICKET_ASSIGNED", f"ticket:{ticket.pk}")
@@ -271,7 +285,8 @@ class TicketViewSet(viewsets.ModelViewSet):
             raise Conflict({"status": "Não é possível adicionar comentários a um chamado fechado ou cancelado."})
         serializer = CommentSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        serializer.save(ticket=ticket, author=request.user)
+        comment = serializer.save(ticket=ticket, author=request.user)
+        notify_comment(ticket, comment)
         if ticket.status == Ticket.Status.WAITING and ticket.requester_id == request.user.id:
             transition(ticket, Ticket.Status.IN_PROGRESS, request.user)
         return Response(serializer.data, status=status.HTTP_201_CREATED)

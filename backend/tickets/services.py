@@ -13,6 +13,7 @@ from rest_framework.exceptions import ValidationError
 from core.exceptions import Conflict
 from .algorithms import FINISHED_STATUSES, UnionFind
 from .models import DuplicateLink, Ticket, TicketHistory
+from .notifications import notify_status_change
 
 # Máquina de estados: para cada status atual, os status para os quais o
 # chamado pode ir. FECHADO e CANCELADO são finais (não há saída).
@@ -93,6 +94,8 @@ def transition(ticket, new_status, user, solution=""):
     ticket.save()
     # 4) Registra a mudança no histórico imutável do chamado.
     TicketHistory.objects.create(ticket=ticket, previous_status=previous, new_status=new_status, changed_by=user)
+    # 5) Avisa por e-mail o solicitante e o técnico (enviado após o commit).
+    notify_status_change(ticket, previous, new_status, user)
     return ticket
 
 

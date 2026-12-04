@@ -24,17 +24,20 @@ def client_ip(request):
     return request.META.get("REMOTE_ADDR", "")
 
 
-def audit(request, action, resource, details=None):
+def audit(request, action, resource, details=None, user=None):
     """Grava um registro de auditoria para a requisição atual.
 
     Parâmetros:
     - action: código da ação executada (ex.: "LOGIN");
     - resource: recurso afetado, no formato "tipo:id";
-    - details: dicionário opcional com informações complementares.
+    - details: dicionário opcional com informações complementares;
+    - user: autor da ação quando ele ainda não está na requisição (por
+      exemplo, no próprio login ou na redefinição de senha).
     """
     raw_ip = client_ip(request)
     # Pseudonimização do IP: permite correlacionar eventos do mesmo IP sem guardá-lo.
     ip_hash = hashlib.sha256(f"{settings.AUDIT_IP_SALT}:{raw_ip}".encode()).hexdigest() if raw_ip else ""
     # Requisições anônimas (ex.: login com falha) são registradas sem usuário.
-    user = request.user if getattr(request, "user", None) and request.user.is_authenticated else None
+    if user is None and getattr(request, "user", None) and request.user.is_authenticated:
+        user = request.user
     return AuditLog.objects.create(user=user, action=action, resource=resource, ip_hash=ip_hash, details=details or {})

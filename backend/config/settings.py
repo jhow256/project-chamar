@@ -147,6 +147,17 @@ X_FRAME_OPTIONS = "DENY"
 # Por padrão os e-mails (ex.: recuperação de senha) são apenas impressos no console.
 EMAIL_BACKEND = os.environ.get("EMAIL_BACKEND", "django.core.mail.backends.console.EmailBackend")
 DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "nao-responda@chamar.local")
+# Servidor SMTP, usado quando EMAIL_BACKEND for o de SMTP. Sem configuração,
+# os valores padrão do Django (localhost:25) são mantidos.
+EMAIL_HOST = os.environ.get("EMAIL_HOST", "localhost")
+EMAIL_PORT = int(os.environ.get("EMAIL_PORT", "25"))
+EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "")
+EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
+EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS", "0") == "1"
+# Liga ou desliga as notificações por e-mail dos chamados (tickets/notifications.py).
+NOTIFICATIONS_ENABLED = os.environ.get("NOTIFICATIONS_ENABLED", "1") == "1"
+# Endereço público do frontend, usado nos links dos e-mails (chamado e redefinição de senha).
+FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost")
 # --- Configurações próprias do projeto -----------------------------------
 # Define se o cookie do refresh token exige HTTPS (padrão: sim, fora do DEBUG).
 REFRESH_COOKIE_SECURE = os.environ.get("REFRESH_COOKIE_SECURE", "1" if not DEBUG else "0") == "1"

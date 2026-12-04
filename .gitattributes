@@ -1,0 +1,3 @@
+# Scripts de shell rodam dentro de containers Linux: precisam de quebra de
+# linha LF mesmo quando o repositório é clonado no Windows.
+*.sh text eol=lf

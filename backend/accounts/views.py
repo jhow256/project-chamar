@@ -23,7 +23,7 @@ from rest_framework import status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.throttling import UserRateThrottle
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 from drf_spectacular.utils import OpenApiResponse, OpenApiTypes, extend_schema
@@ -32,6 +32,17 @@ from core.permissions import IsAdmin, IsTechnician
 from . import services as login_guard
 from .models import Consent, User
 from .serializers import ConsentSerializer, ProfileSerializer, UserSerializer
+
+class PasswordResetThrottle(UserRateThrottle):
+    """Limite de pedidos de recuperação de senha (taxa "password_reset" em settings: 3/hora).
+
+    Conta por usuário logado ou, sem login, pelo IP de origem. O escopo é fixo
+    na classe: definido dentro da função da view (como era antes), o DRF não o
+    enxergava e o limite nunca era aplicado.
+    """
+
+    scope = "password_reset"
+
 
 # Nome do cookie HttpOnly que guarda o token de renovação (refresh token).
 COOKIE = "refresh_token"
@@ -137,7 +148,7 @@ def login(request):
     get_token(request)
     response = Response({"access": str(refresh.access_token), "user": ProfileSerializer(user).data})
     set_refresh(response, refresh)
-    audit(request, "LOGIN", "auth")
+    audit(request, "LOGIN", "auth", user=user)
     return response
 
 
@@ -194,7 +205,7 @@ def logout(request):
 @extend_schema(request={"email": OpenApiTypes.EMAIL}, responses={200: OpenApiTypes.OBJECT})
 @api_view(["POST"])
 @permission_classes([AllowAny])
-@throttle_classes([ScopedRateThrottle])
+@throttle_classes([PasswordResetThrottle])
 def password_reset(request):
     """Solicita a recuperação de senha, enviando um token por e-mail.
 
@@ -202,15 +213,23 @@ def password_reset(request):
     descobrir quais e-mails estão cadastrados. O endpoint tem limite de
     requisições (escopo "password_reset") para evitar abuso.
     """
-    password_reset.throttle_scope = "password_reset"
     email = request.data.get("email", "").lower()
     user = User.objects.filter(email=email, is_active=True).first()
     if user:
         # Token assinado do Django: deixa de valer quando a senha muda ou expira.
         token = default_token_generator.make_token(user)
+        # O link leva à página /redefinir-senha do frontend com o identificador
+        # e o token na URL; a página envia os dois para password-reset/confirm/.
+        link = f"{settings.FRONTEND_URL.rstrip('/')}/redefinir-senha?uid={user.pk}&token={token}"
         send_mail(
             "Recuperação de senha",
-            f"Identificador: {user.pk}\nToken de recuperação: {token}",
+            (
+                f"Olá, {user.name}.\n\n"
+                "Recebemos um pedido para redefinir a sua senha no Chamar.\n"
+                f"Para criar uma nova senha, acesse: {link}\n\n"
+                "Se você não fez esse pedido, ignore esta mensagem; sua senha atual continua valendo.\n\n"
+                f"Identificador: {user.pk}\nToken de recuperação: {token}"
+            ),
             settings.DEFAULT_FROM_EMAIL,
             [user.email],
             fail_silently=True,
@@ -221,10 +240,9 @@ def password_reset(request):
 @extend_schema(request={"user_id": OpenApiTypes.UUID, "token": OpenApiTypes.STR, "new_password": OpenApiTypes.STR}, responses={200: OpenApiTypes.OBJECT})
 @api_view(["POST"])
 @permission_classes([AllowAny])
-@throttle_classes([ScopedRateThrottle])
+@throttle_classes([PasswordResetThrottle])
 def password_reset_confirm(request):
     """Confirma a recuperação de senha validando o token e definindo a nova senha."""
-    password_reset_confirm.throttle_scope = "password_reset"
     user = User.objects.filter(pk=request.data.get("user_id"), is_active=True).first()
     token = request.data.get("token", "")
     new_password = request.data.get("new_password", "")
@@ -245,7 +263,7 @@ def password_reset_confirm(request):
         raise ValidationError({"new_password": list(exc.messages)}) from exc
     user.set_password(new_password)
     user.save(update_fields=["password"])
-    audit(request, "PASSWORD_RESET_COMPLETED", f"user:{user.pk}")
+    audit(request, "PASSWORD_RESET_COMPLETED", f"user:{user.pk}", user=user)
     return Response({"mensagem": "Senha redefinida com sucesso."})
 
 
@@ -335,7 +353,8 @@ class UserViewSet(viewsets.ModelViewSet):
     """
 
     # select_related evita uma consulta extra por usuário para buscar o setor.
-    queryset = User.objects.select_related("sector").all()
+    # Ordenação fixa por nome: sem ela a paginação pode repetir ou pular usuários.
+    queryset = User.objects.select_related("sector").order_by("name", "email")
     serializer_class = UserSerializer
     permission_classes = [IsAdmin]
     filterset_fields = ["role", "sector", "is_active"]

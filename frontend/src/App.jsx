@@ -6,9 +6,10 @@ import { useAuth } from './auth'
 import { isAdmin, isTechnician } from './format'
 import { PageSkeleton } from './components/common'
 import { Layout } from './components/Layout'
-import { ErrorPage, LoginPage, PasswordResetPage, PrivacyPage } from './pages/PublicPages'
+import { ErrorPage, LoginPage, PasswordResetConfirmPage, PasswordResetPage, PrivacyPage } from './pages/PublicPages'
 import { NewTicketPage, TicketDetailPage, TicketListPage } from './pages/TicketPages'
 import { CatalogPage, DashboardPage, ProfilePage, UsersPage } from './pages/ManagementPages'
+import { AuditLogPage, TriagePage } from './pages/OperationsPages'
 
 /**
  * Libera a rota apenas para usuários autenticados que atendem à regra de acesso.
@@ -34,6 +35,7 @@ export default function App() {
       {/* Páginas públicas: não exigem login nem usam o layout com menu. */}
       <Route path="/login" element={<LoginPage />} />
       <Route path="/recuperar-senha" element={<PasswordResetPage />} />
+      <Route path="/redefinir-senha" element={<PasswordResetConfirmPage />} />
       <Route path="/privacidade" element={<PrivacyPage />} />
 
       {/* Área logada: qualquer usuário autenticado, dentro do layout com navbar e sidebar. */}
@@ -49,14 +51,17 @@ export default function App() {
           {/* Área técnica: painel e cadastros, para técnicos e administradores. */}
           <Route element={<ProtectedRoute canAccess={isTechnician} />}>
             <Route path="dashboard" element={<DashboardPage />} />
+            <Route path="triagem" element={<TriagePage />} />
             <Route path="cadastros/setores" element={<CatalogPage catalog="sectors" />} />
             <Route path="cadastros/categorias" element={<CatalogPage catalog="categories" />} />
             <Route path="cadastros/equipamentos" element={<CatalogPage catalog="equipmentTypes" />} />
           </Route>
 
-          {/* Área administrativa: gestão de usuários, só para administradores. */}
+          {/* Área administrativa: usuários e auditoria, só para administradores. Fica em /gestao/ porque
+              /admin/ é do painel do Django (o Nginx encaminha esse prefixo ao backend). */}
           <Route element={<ProtectedRoute canAccess={isAdmin} />}>
-            <Route path="admin/usuarios" element={<UsersPage />} />
+            <Route path="gestao/usuarios" element={<UsersPage />} />
+            <Route path="gestao/auditoria" element={<AuditLogPage />} />
           </Route>
 
           {/* Qualquer outro endereço: página "não encontrada". */}

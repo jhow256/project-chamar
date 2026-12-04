@@ -13,7 +13,7 @@ import { useAuth } from '../auth'
 import { initials, isAdmin, isTechnician, roleLabel } from '../format'
 import { pageTransition, snappySpring, softSpring } from '../motion'
 import { ThemeToggleButton } from '../theme'
-import { ChamarMark, IconBuilding, IconChart, IconLogout, IconMenu, IconMonitor, IconPlus, IconTag, IconTicket, IconUser, IconUsers } from './icons'
+import { ChamarMark, IconBuilding, IconChart, IconClock, IconLogout, IconMenu, IconMonitor, IconPlus, IconShield, IconTag, IconTicket, IconUser, IconUsers } from './icons'
 
 /** Acima desta largura a sidebar fica fixa; até ela, vira gaveta. */
 const DRAWER_BREAKPOINT_PX = 1200
@@ -25,8 +25,8 @@ const COLLAPSED_STORAGE_KEY = 'sidebarRecolhida'
 /**
  * Monta as seções do menu lateral de acordo com o perfil do usuário.
  * - Todos: Chamados, Novo chamado e Meu perfil.
- * - Técnicos e administradores: também Dashboard e a seção Cadastros.
- * - Administradores: também Usuários, no início da seção Conta.
+ * - Técnicos e administradores: também Triagem, Dashboard e a seção Cadastros.
+ * - Administradores: também Usuários e Auditoria, no início da seção Conta.
  * @param {object} user Usuário logado.
  * @returns {{ title: string, items: { to: string, label: string, Icon: Function, end?: boolean }[] }[]}
  */
@@ -40,7 +40,7 @@ function menuSectionsFor(user) {
     ],
   }]
   if (isTechnician(user)) {
-    sections[0].items.push({ to: '/dashboard', label: 'Dashboard', Icon: IconChart })
+    sections[0].items.push({ to: '/triagem', label: 'Triagem', Icon: IconClock }, { to: '/dashboard', label: 'Dashboard', Icon: IconChart })
     sections.push({
       title: 'Cadastros',
       items: [
@@ -51,7 +51,7 @@ function menuSectionsFor(user) {
     })
   }
   const accountItems = [{ to: '/perfil', label: 'Meu perfil', Icon: IconUser }]
-  if (isAdmin(user)) accountItems.unshift({ to: '/admin/usuarios', label: 'Usuários', Icon: IconUsers })
+  if (isAdmin(user)) accountItems.unshift({ to: '/gestao/usuarios', label: 'Usuários', Icon: IconUsers }, { to: '/gestao/auditoria', label: 'Auditoria', Icon: IconShield })
   sections.push({ title: 'Conta', items: accountItems })
   return sections
 }
